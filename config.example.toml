@@ -1,0 +1,10 @@
+[llm]
+model = "gemini/gemini-flash-latest"
+api_key = ""
+timeout_seconds = 60
+json_mode = false
+# 使用自定义服务地址时，可设置 api_base。
+# api_base = "http://localhost:8000/v1"
+
+[loop]
+recursion_limit = 50

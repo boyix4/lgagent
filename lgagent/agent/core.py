@@ -1,0 +1,42 @@
+from collections.abc import Callable, Iterable, Mapping
+from copy import deepcopy
+from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, isfunction, signature
+import re
+from types import MappingProxyType
+from typing import Any
+
+from langchain_core.utils.function_calling import convert_to_openai_tool
+
+
+class Agent:
+    def __init__(
+        self,
+        instruction: str = "",
+        tools: Iterable[Callable[..., Any]] = (),
+    ) -> None:
+        self.instruction = instruction
+        registered_tools: dict[str, Callable[..., Any]] = {}
+        self._tool_schemas: list[dict[str, Any]] = []
+        for tool in tools:
+            if not isfunction(tool) or iscoroutinefunction(tool) or isasyncgenfunction(tool):
+                raise TypeError("Tools must be synchronous Python functions")
+            if any(
+                parameter.kind in (Parameter.POSITIONAL_ONLY, Parameter.VAR_POSITIONAL)
+                for parameter in signature(tool).parameters.values()
+            ):
+                raise TypeError(f"Tool {tool.__name__!r} must accept keyword arguments")
+
+            schema = convert_to_openai_tool(tool)
+            name = schema["function"]["name"]
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", name):
+                raise ValueError(f"Invalid tool name {name!r}")
+            if name in registered_tools:
+                raise ValueError(f"Duplicate tool name {name!r}")
+            registered_tools[name] = tool
+            self._tool_schemas.append(schema)
+
+        self.tools: Mapping[str, Callable[..., Any]] = MappingProxyType(registered_tools)
+
+    @property
+    def tool_schemas(self) -> list[dict[str, Any]]:
+        return deepcopy(self._tool_schemas)
