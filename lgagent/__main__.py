@@ -1,9 +1,11 @@
 import argparse
+import asyncio
+import signal
 import sys
 
-from .agent import Agent
-from .runner import Runner
-from .utils import AssistantContent, RunnerConfig
+from lgagent.agent import Agent
+from lgagent.runner import Runner
+from lgagent.utils import AssistantContent, RunnerConfig
 
 
 def add_numbers(a: int, b: int) -> int:
@@ -30,7 +32,12 @@ def main() -> None:
         Agent(instruction="用用户使用的语言回复，需要计算两个整数之和时请调用工具。", tools=[add_numbers]),
         config,
     )
-    print("输入 /exit 退出。请求失败后可输入 /retry 继续本轮。")
+    asyncio.run(_chat(runner, args.user_id))
+
+
+async def _chat(runner: Runner, user_id: str | None) -> None:
+    loop = asyncio.get_running_loop()
+    print("生成时按 Ctrl+C 停止本轮。输入 /exit 退出，失败后可输入 /retry。")
     while True:
         try:
             message = input("你 > ").strip()
@@ -41,17 +48,36 @@ def main() -> None:
             return
         if not message:
             continue
+
+        previous_handler = signal.signal(
+            signal.SIGINT,
+            lambda *_: loop.call_soon_threadsafe(lambda: runner.cancel("cli", user_id=user_id)),
+        )
+        line_open = False
+        failure = None
         try:
-            events = runner.run(
-                "cli", None if message == "/retry" else message, user_id=args.user_id,
-            )
+            async for event in runner.run(
+                "cli", None if message == "/retry" else message, user_id=user_id,
+            ):
+                if not isinstance(event.content, AssistantContent):
+                    continue
+                if event.partial and event.content.text:
+                    prefix = "" if line_open else "Agent > "
+                    print(prefix + event.content.text, end="", flush=True)
+                    line_open = True
+                elif not event.partial and line_open:
+                    print()
+                    line_open = False
         except Exception as error:
-            print(f"执行失败 ({type(error).__name__})。可输入 /retry 重试。", file=sys.stderr)
-            continue
-        if events:
-            content = events[-1].content
-            if isinstance(content, AssistantContent) and content.text:
-                print(f"Agent > {content.text}")
+            failure = error
+        finally:
+            signal.signal(signal.SIGINT, previous_handler)
+            if line_open:
+                print()
+        if failure is not None:
+            print(f"执行失败 ({type(failure).__name__})。可输入 /retry 重试。", file=sys.stderr)
+        elif runner.session_service.get_turn_status("cli", user_id=user_id) == "cancelled":
+            print("已停止本轮。")
 
 
 if __name__ == "__main__":

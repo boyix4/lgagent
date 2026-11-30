@@ -1,9 +1,12 @@
-from contextlib import closing
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import aclosing
+from uuid import uuid4
 
 from ..agent import Agent
 from ..loop import AgentLoop
 from ..utils.config import RunnerConfig
-from ..utils.events import AgentEvent, AssistantContent, UserContent
+from ..utils.events import AgentEvent, AssistantContent, TurnStatus, UserContent, pending_tool_calls
 from ..utils.session import InMemorySessionService
 
 
@@ -20,33 +23,95 @@ class Runner:
             session_service if session_service is not None else InMemorySessionService()
         )
         self._loop = AgentLoop(self.agent, self.config)
+        self._active: dict[tuple[str | None, str], asyncio.Event] = {}
 
-    def run(
+    def cancel(self, session_id: str, *, user_id: str | None = None) -> None:
+        """Request that the active run stop. Keep consuming run() until it ends."""
+        cancelled = self._active.get((user_id, session_id))
+        if cancelled is not None:
+            cancelled.set()
+
+    async def run(
         self,
         session_id: str,
         message: str | AgentEvent | None = None,
         *,
         user_id: str | None = None,
-    ) -> list[AgentEvent]:
-        """Return the newly generated events. Omit message to resume an unfinished turn."""
+    ) -> AsyncIterator[AgentEvent]:
+        """Stream generated events. Omit message to resume an unfinished turn."""
         if isinstance(message, str):
             message = AgentEvent(role="user", content=UserContent(text=message))
-        if message is not None and message.role != "user":
-            raise ValueError("Runner.run accepts a user event as its input message")
+        if message is not None and (message.role != "user" or message.partial):
+            raise ValueError("Runner.run accepts a complete user event as its input message")
 
-        with self.session_service.locked(session_id, user_id=user_id):
-            history = self.session_service.get_events(session_id, user_id=user_id)
-            if message is not None:
-                if history:
-                    previous = history[-1].content
-                    if not isinstance(previous, AssistantContent) or previous.tool_call:
+        cancelled = asyncio.Event()
+        queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
+        task = asyncio.create_task(self._run(session_id, message, user_id, cancelled, queue))
+        try:
+            while (event := await queue.get()) is not None:
+                yield event.model_copy(deep=True)
+        finally:
+            cancelled.set()
+            await asyncio.shield(task)
+
+    async def _run(
+        self,
+        session_id: str,
+        message: AgentEvent | None,
+        user_id: str | None,
+        cancelled: asyncio.Event,
+        queue: asyncio.Queue[AgentEvent | None],
+    ) -> None:
+        service = self.session_service
+        run_id = uuid4().hex
+        content = AssistantContent()
+
+        def publish(event: AgentEvent) -> AgentEvent:
+            nonlocal content
+            event = event.model_copy(update={"run_id": run_id})
+            if event.partial:
+                assert isinstance(event.content, AssistantContent)
+                content = content.append_delta(event.content)
+            else:
+                service.append_events(session_id, [event], user_id=user_id)
+                content = AssistantContent()
+            return event
+
+        try:
+            async with service.locked(session_id, user_id=user_id):
+                history = service.get_events(session_id, user_id=user_id)
+                previous = service.get_turn_status(session_id, user_id=user_id)
+                if message is None:
+                    if not history or previous in ("completed", "cancelled"):
+                        return
+                else:
+                    if pending_tool_calls(history):
                         raise ValueError("Resume the unfinished turn by omitting the message")
-                self.session_service.append_events(session_id, [message], user_id=user_id)
-                history.append(message)
+                    service.append_events(session_id, [message], user_id=user_id)
+                    history.append(message)
 
-            generated: list[AgentEvent] = []
-            with closing(self._loop.stream(history)) as batches:
-                for events in batches:
-                    self.session_service.append_events(session_id, events, user_id=user_id)
-                    generated.extend(events)
-            return generated
+                key = (user_id, session_id)
+                self._active[key] = cancelled
+                status: TurnStatus = "failed"
+                try:
+                    async with aclosing(self._loop.stream(
+                        history, cancelled=cancelled, publish=publish,
+                    )) as events:
+                        async for event in events:
+                            queue.put_nowait(event)
+                    status = "cancelled" if cancelled.is_set() else "completed"
+                finally:
+                    try:
+                        if content.text or content.think or content.tool_call:
+                            service.append_events(session_id, [AgentEvent(
+                                role="assistant", content=content, partial=True,
+                                run_id=run_id, status=status,
+                            )], user_id=user_id)
+                    except Exception:
+                        status = "failed"
+                        raise
+                    finally:
+                        service.set_turn_status(session_id, status, user_id=user_id)
+                        del self._active[key]
+        finally:
+            queue.put_nowait(None)

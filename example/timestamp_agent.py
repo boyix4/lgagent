@@ -1,8 +1,9 @@
 """A small agent that uses a tool to get the current Unix timestamp."""
 
+import asyncio
 from time import time
 
-from lgagent import Agent, AssistantContent, Runner, RunnerConfig
+from lgagent import Agent, Runner, RunnerConfig
 
 
 def get_current_timestamp() -> float:
@@ -10,7 +11,7 @@ def get_current_timestamp() -> float:
     return time()
 
 
-def main() -> None:
+async def main() -> None:
     agent = Agent(
         instruction=(
             "用用户使用的语言回答。需要当前时间或时间戳时，"
@@ -20,9 +21,9 @@ def main() -> None:
     )
     runner = Runner(agent, config=RunnerConfig.from_file())
 
-    for event in runner.run("timestamp-demo", "现在的 Unix 时间戳是多少？"):
-        print(event)
+    async for event in runner.run("timestamp-demo", "现在的 Unix 时间戳是多少？"):
+        print(event.model_dump_json(exclude_defaults=True), flush=True)
 
 
 if __name__ == "__main__":
-    main()
+    asyncio.run(main())

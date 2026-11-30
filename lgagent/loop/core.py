@@ -1,5 +1,6 @@
-from collections.abc import Iterator
-from contextlib import closing
+import asyncio
+from collections.abc import AsyncIterator, Callable
+from contextlib import aclosing
 from copy import deepcopy
 import json
 from operator import add
@@ -7,36 +8,47 @@ from typing import Annotated, Any, Literal, TypedDict
 
 import litellm
 from langgraph.graph import END, START, StateGraph
+from langgraph.runtime import Runtime
 
 from ..agent import Agent
 from ..utils.config import RunnerConfig
-from ..utils.events import AgentEvent, AssistantContent, ToolCall, ToolContent, UserContent
+from ..utils.events import (
+    AgentEvent, AssistantContent, ToolCall, ToolContent, UserContent, pending_tool_calls,
+)
 
 
 class LoopState(TypedDict):
     events: Annotated[list[AgentEvent], add]
 
 
+class LoopContext(TypedDict):
+    cancelled: asyncio.Event
+    publish: Callable[[AgentEvent], AgentEvent]
+
+
 TOOL_INSTRUCTION = "Use the registered functions when needed through the API's tool calls."
 
 
 def _after_llm(state: LoopState) -> Literal["tool", "__end__"]:
-    content = state["events"][-1].content
-    if isinstance(content, AssistantContent) and content.tool_call:
+    event = state["events"][-1]
+    if not event.partial and isinstance(event.content, AssistantContent) and event.content.tool_call:
         return "tool"
     return END
 
 
 def _entry(state: LoopState) -> Literal["llm", "tool", "__end__"]:
-    if not state["events"]:
-        return END
-    if state["events"][-1].role in ("user", "tool"):
+    events = state["events"]
+    if pending_tool_calls(events):
+        return "tool"
+    if events and (events[-1].role in ("user", "tool") or events[-1].partial):
         return "llm"
-    return _after_llm(state)
+    return END
 
 
 def _as_message(event: AgentEvent) -> dict[str, Any]:
     content = event.content
+    if event.partial and isinstance(content, AssistantContent):
+        return {"role": "assistant", "content": content.text or ""}
     if isinstance(content, UserContent):
         return {"role": event.role, "content": content.text}
     if isinstance(content, ToolContent):
@@ -78,7 +90,7 @@ class AgentLoop:
     def __init__(self, agent: Agent, config: RunnerConfig) -> None:
         self._agent = agent
         self._config = config
-        graph = StateGraph(LoopState)
+        graph = StateGraph(LoopState, context_schema=LoopContext)
         graph.add_node("llm", self._llm)
         graph.add_node("tool", self._tool)
         graph.add_conditional_edges(START, _entry)
@@ -86,17 +98,46 @@ class AgentLoop:
         graph.add_edge("tool", "llm")
         self._graph = graph.compile()
 
-    def stream(self, events: list[AgentEvent]) -> Iterator[list[AgentEvent]]:
-        with closing(self._graph.stream(
+    async def stream(
+        self,
+        events: list[AgentEvent],
+        *,
+        cancelled: asyncio.Event,
+        publish: Callable[[AgentEvent], AgentEvent],
+    ) -> AsyncIterator[AgentEvent]:
+        async with aclosing(self._graph.astream(
             {"events": events},
             {"recursion_limit": self._config.loop.recursion_limit},
-            stream_mode="updates",
-        )) as updates:
-            for update in updates:
-                for node_output in update.values():
-                    yield node_output["events"]
+            context=LoopContext(cancelled=cancelled, publish=publish),
+            stream_mode="custom",
+        )) as stream:
+            async for event in stream:
+                yield event
 
-    def _llm(self, state: LoopState) -> LoopState:
+    async def _llm(self, state: LoopState, runtime: Runtime[LoopContext]) -> LoopState:
+        cancelled = runtime.context["cancelled"]
+        if cancelled.is_set():
+            return {"events": []}
+
+        model = asyncio.create_task(self._read_model(state["events"], runtime))
+        stop = asyncio.create_task(cancelled.wait())
+        try:
+            await asyncio.wait((model, stop), return_when=asyncio.FIRST_COMPLETED)
+            if cancelled.is_set():
+                return {"events": []}
+            event = runtime.context["publish"](
+                AgentEvent(role="assistant", content=model.result()),
+            )
+            runtime.stream_writer(event)
+            return {"events": [event]}
+        finally:
+            model.cancel()
+            stop.cancel()
+            await asyncio.gather(model, stop, return_exceptions=True)
+
+    async def _read_model(
+        self, history: list[AgentEvent], runtime: Runtime[LoopContext],
+    ) -> AssistantContent:
         config = self._config.llm
         instruction = TOOL_INSTRUCTION
         request_options: dict[str, Any] = deepcopy(config.completion_options)
@@ -106,58 +147,92 @@ class AgentLoop:
         instruction = f"{instruction}\n\n{self._agent.instruction}".strip()
         messages = [
             {"role": "system", "content": instruction},
-            *(_as_message(event) for event in state["events"]),
+            *(_as_message(event) for event in history),
         ]
         tools = self._agent.tool_schemas
         if tools:
             request_options["tools"] = tools
-        response = litellm.completion(
+        publish = runtime.context["publish"]
+        cancelled = runtime.context["cancelled"]
+        content = AssistantContent()
+        finished = False
+        response = await litellm.acompletion(
             model=config.model,
             api_key=config.api_key.get_secret_value() if config.api_key else None,
             api_base=config.api_base,
             messages=messages,
             timeout=config.timeout_seconds,
+            stream=True,
             **request_options,
         )
-        choice = response.choices[0]
-        if choice.finish_reason not in ("stop", "tool_calls", None):
-            raise RuntimeError(f"The model stopped with {choice.finish_reason!r}")
-        message = choice.message
-        think = getattr(message, "reasoning_content", None)
-        if not isinstance(think, str):
-            think = None
-        content = AssistantContent(
-            text=message.content,
-            think=think,
-            tool_call=tuple(
-                ToolCall(
-                    tool_call_id=call.id,
-                    name=call.function.name,
-                    arguments=_parse_arguments(call.function.arguments),
+        async with aclosing(response) as stream:
+            async for chunk in stream:
+                if cancelled.is_set():
+                    break
+                choice = next((choice for choice in chunk.choices if choice.index == 0), None)
+                if choice is None:
+                    continue
+                delta = choice.delta
+                fragment = AssistantContent(
+                    text=delta.content or None,
+                    think=getattr(delta, "reasoning_content", None) or None,
+                    tool_call=tuple(
+                        ToolCall(
+                            index=call.index,
+                            tool_call_id=call.id or "",
+                            name=call.function.name or "",
+                            arguments=call.function.arguments or "",
+                        )
+                        for call in (delta.tool_calls or ())
+                    ),
                 )
-                for call in (message.tool_calls or ())
-            ),
+                if fragment.text or fragment.think or fragment.tool_call:
+                    content = content.append_delta(fragment)
+                    runtime.stream_writer(publish(
+                        AgentEvent(role="assistant", content=fragment, partial=True),
+                    ))
+                if choice.finish_reason:
+                    if choice.finish_reason not in ("stop", "tool_calls"):
+                        raise RuntimeError(f"The model stopped with {choice.finish_reason!r}")
+                    finished = True
+
+        if not finished:
+            raise RuntimeError("The model stream ended without a finish reason")
+        calls = tuple(
+            ToolCall(
+                tool_call_id=call.tool_call_id,
+                name=call.name,
+                arguments=_parse_arguments(call.arguments),
+            )
+            for call in sorted(content.tool_call, key=lambda call: call.index or 0)
         )
-        return {"events": [AgentEvent(role="assistant", content=content)]}
+        ids = {call.tool_call_id for call in calls}
+        if "" in ids or len(ids) != len(calls):
+            raise RuntimeError("The model returned missing or duplicate tool call IDs")
+        return content.model_copy(update={"tool_call": calls})
 
-    def _tool(self, state: LoopState) -> LoopState:
-        content = state["events"][-1].content
-        assert isinstance(content, AssistantContent) and content.tool_call
-
+    async def _tool(self, state: LoopState, runtime: Runtime[LoopContext]) -> LoopState:
+        publish = runtime.context["publish"]
+        cancelled = runtime.context["cancelled"]
         events = []
-        for call in content.tool_call:
-            try:
-                tool = self._agent.tools.get(call.name)
-                if tool is None:
-                    raise ValueError(f"Unknown tool {call.name!r}")
-                if not isinstance(call.arguments, dict):
-                    raise ValueError("Tool arguments must be a JSON object")
-                value = tool(**deepcopy(call.arguments))
-                result = json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
-            except Exception as error:
-                result = {"error": f"{type(error).__name__}: {error}"}
-            events.append(AgentEvent(
+        for call in pending_tool_calls(state["events"]):
+            if cancelled.is_set():
+                result = {"error": "cancelled"}
+            else:
+                try:
+                    if not isinstance(call.arguments, dict):
+                        raise ValueError("Tool arguments must be a JSON object")
+                    tool = self._agent.tools.get(call.name)
+                    if tool is None:
+                        raise ValueError(f"Unknown tool {call.name!r}")
+                    value = await asyncio.to_thread(tool, **deepcopy(call.arguments))
+                    result = json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
+                except Exception as error:
+                    result = {"error": f"{type(error).__name__}: {error}"}
+            event = publish(AgentEvent(
                 role="tool",
                 content=ToolContent(**call.model_dump(), result=result),
             ))
+            events.append(event)
+            runtime.stream_writer(event)
         return {"events": events}

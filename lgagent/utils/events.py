@@ -16,6 +16,7 @@ class ToolCall(EventModel):
     name: str
     # Keep invalid arguments so the tool can report the error under the same ID.
     arguments: dict[str, JsonValue] | str
+    index: int | None = None
 
 
 class ToolContent(ToolCall):
@@ -27,10 +28,37 @@ class AssistantContent(EventModel):
     think: str | None = None
     tool_call: tuple[ToolCall, ...] = ()
 
+    def append_delta(self, delta: "AssistantContent") -> "AssistantContent":
+        calls = self.tool_call
+        if delta.tool_call:
+            by_index = {call.index: call for call in calls}
+            for fragment in delta.tool_call:
+                previous = by_index.get(fragment.index)
+                if previous is not None:
+                    assert isinstance(previous.arguments, str) and isinstance(fragment.arguments, str)
+                    fragment = fragment.model_copy(update={
+                        "tool_call_id": previous.tool_call_id + fragment.tool_call_id,
+                        "name": previous.name + fragment.name,
+                        "arguments": previous.arguments + fragment.arguments,
+                    })
+                by_index[fragment.index] = fragment
+            calls = tuple(by_index.values())
+        return AssistantContent(
+            text=(self.text or "") + delta.text if delta.text else self.text,
+            think=(self.think or "") + delta.think if delta.think else self.think,
+            tool_call=calls,
+        )
+
+
+TurnStatus = Literal["completed", "cancelled", "failed"]
+
 
 class AgentEvent(EventModel):
     role: Literal["user", "tool", "assistant"]
     content: UserContent | ToolContent | AssistantContent
+    partial: bool = False
+    run_id: str | None = None
+    status: Literal["cancelled", "failed"] | None = None
 
     @field_validator("content", mode="before")
     @classmethod
@@ -44,3 +72,17 @@ class AgentEvent(EventModel):
         if content_type is None:
             return value
         return content_type.model_validate(value)
+
+
+def pending_tool_calls(events: list[AgentEvent]) -> tuple[ToolCall, ...]:
+    results: set[str] = set()
+    for event in reversed(events):
+        if event.partial:
+            continue
+        if isinstance(event.content, ToolContent):
+            results.add(event.content.tool_call_id)
+        elif isinstance(event.content, AssistantContent):
+            return tuple(call for call in event.content.tool_call if call.tool_call_id not in results)
+        else:
+            break
+    return ()

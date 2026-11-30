@@ -35,15 +35,15 @@ api_base = "https://api.deepseek.com"
 extra_body = { thinking = { type = "disabled" } }
 ```
 
-随后在项目根目录运行 `python -m lgagent`。程序默认从当前工作目录的 `config.local.toml` 读取配置。若配置文件放在其他位置，可运行 `python -m lgagent --config 路径\到\配置文件.toml` 指定文件。可用 `python -m lgagent --user-id alice` 为本次对话指定用户标识。
+随后在项目根目录运行 `python -m lgagent`。程序默认从当前工作目录的 `config.local.toml` 读取配置。若配置文件放在其他位置，可运行 `python -m lgagent --config 路径\到\配置文件.toml` 指定文件。可用 `python -m lgagent --user-id alice` 为本次对话指定用户标识。终端随生成进度显示文本，按 Ctrl+C 停止本轮，失败后可输入 `/retry`。
 
 ## 三层结构
 
 | 层 | 入口 | 职责 |
 | --- | --- | --- |
-| Runner | `lgagent/runner/` | 接收 Agent、配置和用户消息。用 `session_service` 按 `user_id` 和 `session_id` 保存事件，完成一个节点后即保存该节点产出的事件。 |
+| Runner | `lgagent/runner/` | 接收 Agent、配置和用户消息。异步交付事件，按 `user_id` 和 `session_id` 保存完整事件及中断前交付的内容。 |
 | Agent | `lgagent/agent/` | 保存 instruction 和注册的同步 Python 函数。根据函数签名、类型注解和文档字符串生成工具定义。工具接受关键字参数并返回可序列化为 JSON 的值。 |
-| Loop | `lgagent/loop/` | LangGraph 入口按最新事件分流。`user` 或 `tool` 进入 LLM，带 `tool_call` 的 `assistant` 进入工具节点。工具节点始终回到 LLM。LLM 未发出工具调用时结束本轮。 |
+| Loop | `lgagent/loop/` | LangGraph 根据会话事件决定是否调用模型或继续未执行的工具。模型节点聚合增量，工具节点逐条返回结果。 |
 
 公共事件、配置与内存 session service 位于 `lgagent/utils/`。
 
@@ -59,6 +59,8 @@ extra_body = { thinking = { type = "disabled" } }
 
 同一条 `tool_call` 事件可以包含多个函数调用。每个工具结果使用对应的 `tool_call_id`。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。本地内存会话随进程退出而丢失。
 
+助手增量带有 `partial=True`，按流中的顺序交付。增量中的工具调用有 `index`，用于拼接同一次模型响应中交错到达的调用片段。完整助手事件和工具结果在保存后以 `partial=False` 交付。取消或断流时，会话用一条 `partial=True` 的助手事件保存当前响应全部交付的内容，并记录 `run_id` 和 `status`。后续模型请求按助手角色回放其中的文本。
+
 ## 自定义 Agent
 
 `example/timestamp_agent.py` 展示如何注册获取当前 Unix 秒级时间戳的工具。准备好根目录的 `config.local.toml` 后，在项目根目录运行：
@@ -70,7 +72,9 @@ python example/timestamp_agent.py
 下面的代码展示如何注册普通 Python 函数作为 Agent 工具：
 
 ```python
-from lgagent import Agent, Runner, RunnerConfig
+import asyncio
+
+from lgagent import Agent, AssistantContent, Runner, RunnerConfig
 
 
 def multiply(a: int, b: int) -> int:
@@ -78,13 +82,21 @@ def multiply(a: int, b: int) -> int:
     return a * b
 
 
-agent = Agent(instruction="用中文回答，乘法请使用工具。", tools=[multiply])
-runner = Runner(agent, config=RunnerConfig.from_file())
+async def main():
+    agent = Agent(instruction="用中文回答，乘法请使用工具。", tools=[multiply])
+    runner = Runner(agent, config=RunnerConfig.from_file())
 
-for event in runner.run("demo", "帮我计算 7 乘以 6", user_id="alice"):
-    print(event.model_dump_json())
+    async for event in runner.run("demo", "帮我计算 7 乘以 6", user_id="alice"):
+        if event.partial and isinstance(event.content, AssistantContent) and event.content.text:
+            print(event.content.text, end="", flush=True)
+    print()
+
+
+asyncio.run(main())
 ```
 
-`run()` 返回本轮新生成的 assistant 和 tool 事件。续聊、重试和查询历史时，使用相同的 `session_id` 和 `user_id`。例如，调用 `runner.run("demo", user_id="alice")` 从最后一条已保存的事件继续，调用 `runner.session_service.get_events("demo", user_id="alice")` 查看完整历史。省略 `user_id` 时，仍可用原有调用方式访问未指定用户的会话。
+界面的停止按钮或其他 asyncio 任务可调用 `runner.cancel("demo", user_id="alice")` 请求停止该会话的当前运行。请求停止后继续消费事件，缓冲中的内容仍会返回。事件流结束时，loop 已停止，中断内容和轮次状态已保存。可通过 `runner.session_service.get_turn_status("demo", user_id="alice")` 查询状态。执行失败时，事件流先交付剩余片段，完成保存后抛出异常。
+
+续聊、重试和查询历史时，使用相同的 `session_id` 和 `user_id`。省略 `message` 可重试失败的轮次，取消后的轮次从新消息开始。用 `runner.session_service.get_events("demo", user_id="alice")` 查看已保存的历史。
 
 运行 `python -m unittest discover -s tests -v`，测试使用 LangGraph 和模拟的模型响应，无需 API key。
