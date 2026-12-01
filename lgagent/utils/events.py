@@ -50,14 +50,14 @@ class AssistantContent(EventModel):
         )
 
 
-TurnStatus = Literal["completed", "cancelled", "failed"]
+RoundStatus = Literal["completed", "cancelled", "failed"]
 
 
 class AgentEvent(EventModel):
     role: Literal["user", "tool", "assistant"]
     content: UserContent | ToolContent | AssistantContent
     partial: bool = False
-    run_id: str | None = None
+    round_id: str | None = None
     status: Literal["cancelled", "failed"] | None = None
 
     @field_validator("content", mode="before")

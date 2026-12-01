@@ -59,7 +59,7 @@ extra_body = { thinking = { type = "disabled" } }
 
 同一条 `tool_call` 事件可以包含多个函数调用。每个工具结果使用对应的 `tool_call_id`。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。本地内存会话随进程退出而丢失。
 
-助手增量带有 `partial=True`，按流中的顺序交付。增量中的工具调用有 `index`，用于拼接同一次模型响应中交错到达的调用片段。完整助手事件和工具结果在保存后以 `partial=False` 交付。取消或断流时，会话用一条 `partial=True` 的助手事件保存当前响应全部交付的内容，并记录 `run_id` 和 `status`。后续模型请求按助手角色回放其中的文本。
+助手增量带有 `partial=True`，按流中的顺序交付。增量中的工具调用有 `index`，用于拼接同一次模型响应中交错到达的调用片段。完整助手事件和工具结果在保存后以 `partial=False` 交付。取消或断流时，会话用一条 `partial=True` 的助手事件保存当前响应全部交付的内容，并记录 `round_id` 和 `status`。同一次执行产生的助手增量、完整助手消息和工具结果使用相同 `round_id`，显式重试会生成新的标识。后续模型请求按助手角色回放其中的文本。
 
 ## 自定义 Agent
 
@@ -95,7 +95,7 @@ async def main():
 asyncio.run(main())
 ```
 
-界面的停止按钮或其他 asyncio 任务可调用 `runner.cancel("demo", user_id="alice")` 请求停止该会话的当前运行。请求停止后继续消费事件，缓冲中的内容仍会返回。事件流结束时，loop 已停止，中断内容和轮次状态已保存。可通过 `runner.session_service.get_turn_status("demo", user_id="alice")` 查询状态。执行失败时，事件流先交付剩余片段，完成保存后抛出异常。
+界面的停止按钮或其他 asyncio 任务可调用 `runner.cancel("demo", user_id="alice")` 请求停止该会话的当前运行。请求停止后继续消费事件，缓冲中的内容仍会返回。事件流结束时，loop 已停止，中断内容和轮次状态已保存。可通过 `runner.session_service.get_round_status("demo", user_id="alice")` 查询状态。执行失败时，事件流先交付剩余片段，完成保存后抛出异常。
 
 续聊、重试和查询历史时，使用相同的 `session_id` 和 `user_id`。省略 `message` 可重试失败的轮次，取消后的轮次从新消息开始。用 `runner.session_service.get_events("demo", user_id="alice")` 查看已保存的历史。
 

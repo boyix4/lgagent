@@ -2,14 +2,14 @@ from asyncio import Lock
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 
-from .events import AgentEvent, TurnStatus
+from .events import AgentEvent, RoundStatus
 
 
 @dataclass
 class _Session:
     events: list[AgentEvent] = field(default_factory=list)
     lock: Lock = field(default_factory=Lock)
-    status: TurnStatus | None = None
+    round_status: RoundStatus | None = None
 
 
 class InMemorySessionService:
@@ -33,13 +33,13 @@ class InMemorySessionService:
         session = self._get_session(session_id, user_id)
         return [event.model_copy(deep=True) for event in session.events]
 
-    def get_turn_status(self, session_id: str, *, user_id: str | None = None) -> TurnStatus | None:
-        return self._get_session(session_id, user_id).status
+    def get_round_status(self, session_id: str, *, user_id: str | None = None) -> RoundStatus | None:
+        return self._get_session(session_id, user_id).round_status
 
-    def set_turn_status(
-        self, session_id: str, status: TurnStatus, *, user_id: str | None = None,
+    def set_round_status(
+        self, session_id: str, round_status: RoundStatus, *, user_id: str | None = None,
     ) -> None:
-        self._get_session(session_id, user_id).status = status
+        self._get_session(session_id, user_id).round_status = round_status
 
     def append_events(
         self,

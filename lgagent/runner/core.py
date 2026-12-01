@@ -6,7 +6,7 @@ from uuid import uuid4
 from ..agent import Agent
 from ..loop import AgentLoop
 from ..utils.config import RunnerConfig
-from ..utils.events import AgentEvent, AssistantContent, TurnStatus, UserContent, pending_tool_calls
+from ..utils.events import AgentEvent, AssistantContent, RoundStatus, UserContent, pending_tool_calls
 from ..utils.session import InMemorySessionService
 
 
@@ -38,7 +38,7 @@ class Runner:
         *,
         user_id: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
-        """Stream generated events. Omit message to resume an unfinished turn."""
+        """Stream generated events. Omit message to resume an unfinished round."""
         if isinstance(message, str):
             message = AgentEvent(role="user", content=UserContent(text=message))
         if message is not None and (message.role != "user" or message.partial):
@@ -63,12 +63,12 @@ class Runner:
         queue: asyncio.Queue[AgentEvent | None],
     ) -> None:
         service = self.session_service
-        run_id = uuid4().hex
+        round_id = uuid4().hex
         content = AssistantContent()
 
         def publish(event: AgentEvent) -> AgentEvent:
             nonlocal content
-            event = event.model_copy(update={"run_id": run_id})
+            event = event.model_copy(update={"round_id": round_id})
             if event.partial:
                 assert isinstance(event.content, AssistantContent)
                 content = content.append_delta(event.content)
@@ -80,38 +80,38 @@ class Runner:
         try:
             async with service.locked(session_id, user_id=user_id):
                 history = service.get_events(session_id, user_id=user_id)
-                previous = service.get_turn_status(session_id, user_id=user_id)
+                previous = service.get_round_status(session_id, user_id=user_id)
                 if message is None:
                     if not history or previous in ("completed", "cancelled"):
                         return
                 else:
                     if pending_tool_calls(history):
-                        raise ValueError("Resume the unfinished turn by omitting the message")
+                        raise ValueError("Resume the unfinished round by omitting the message")
                     service.append_events(session_id, [message], user_id=user_id)
                     history.append(message)
 
                 key = (user_id, session_id)
                 self._active[key] = cancelled
-                status: TurnStatus = "failed"
+                round_status: RoundStatus = "failed"
                 try:
                     async with aclosing(self._loop.stream(
                         history, cancelled=cancelled, publish=publish,
                     )) as events:
                         async for event in events:
                             queue.put_nowait(event)
-                    status = "cancelled" if cancelled.is_set() else "completed"
+                    round_status = "cancelled" if cancelled.is_set() else "completed"
                 finally:
                     try:
                         if content.text or content.think or content.tool_call:
                             service.append_events(session_id, [AgentEvent(
                                 role="assistant", content=content, partial=True,
-                                run_id=run_id, status=status,
+                                round_id=round_id, status=round_status,
                             )], user_id=user_id)
                     except Exception:
-                        status = "failed"
+                        round_status = "failed"
                         raise
                     finally:
-                        service.set_turn_status(session_id, status, user_id=user_id)
+                        service.set_round_status(session_id, round_status, user_id=user_id)
                         del self._active[key]
         finally:
             queue.put_nowait(None)
