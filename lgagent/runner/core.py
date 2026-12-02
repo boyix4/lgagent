@@ -6,8 +6,10 @@ from uuid import uuid4
 from ..agent import Agent
 from ..loop import AgentLoop
 from ..utils.config import RunnerConfig
-from ..utils.events import AgentEvent, AssistantContent, RoundStatus, UserContent, pending_tool_calls
-from ..utils.session import InMemorySessionService
+from ..utils.events import (
+    AgentEvent, AssistantContent, RoundStatus, ToolContent, UserContent, pending_tool_calls,
+)
+from ..utils.session import BaseSessionService, InMemorySessionService
 
 
 class Runner:
@@ -15,7 +17,7 @@ class Runner:
         self,
         agent: Agent,
         config: RunnerConfig | None = None,
-        session_service: InMemorySessionService | None = None,
+        session_service: BaseSessionService | None = None,
     ) -> None:
         self.agent = agent
         self.config = config if config is not None else RunnerConfig.from_file()
@@ -65,53 +67,87 @@ class Runner:
         service = self.session_service
         round_id = uuid4().hex
         content = AssistantContent()
+        final_answer_saved = False
 
-        def publish(event: AgentEvent) -> AgentEvent:
-            nonlocal content
+        async def publish(event: AgentEvent) -> AgentEvent:
+            nonlocal content, final_answer_saved
             event = event.model_copy(update={"round_id": round_id})
             if event.partial:
                 assert isinstance(event.content, AssistantContent)
                 content = content.append_delta(event.content)
             else:
-                service.append_events(session_id, [event], user_id=user_id)
+                await service.append_events(session_id, [event], user_id=user_id)
                 content = AssistantContent()
+                if isinstance(event.content, AssistantContent) and not event.content.tool_call:
+                    final_answer_saved = True
             return event
+
+        async def finish_round(round_status: RoundStatus) -> None:
+            try:
+                if content.text or content.think or content.tool_call:
+                    await service.append_events(session_id, [AgentEvent(
+                        role="assistant", content=content, partial=True,
+                        round_id=round_id, status=round_status,
+                    )], user_id=user_id)
+            except Exception as error:
+                try:
+                    await service.set_round_status(session_id, "failed", user_id=user_id)
+                except Exception as status_error:
+                    error.add_note(f"Saving failed status also failed: {status_error}")
+                raise
+            await service.set_round_status(session_id, round_status, user_id=user_id)
 
         try:
             async with service.locked(session_id, user_id=user_id):
-                history = service.get_events(session_id, user_id=user_id)
-                previous = service.get_round_status(session_id, user_id=user_id)
+                history = await service.get_events(session_id, user_id=user_id)
+                previous = await service.get_round_status(session_id, user_id=user_id)
                 if message is None:
                     if not history or previous in ("completed", "cancelled"):
                         return
-                else:
-                    if pending_tool_calls(history):
-                        raise ValueError("Resume the unfinished round by omitting the message")
-                    service.append_events(session_id, [message], user_id=user_id)
-                    history.append(message)
-
                 key = (user_id, session_id)
                 self._active[key] = cancelled
-                round_status: RoundStatus = "failed"
                 try:
-                    async with aclosing(self._loop.stream(
-                        history, cancelled=cancelled, publish=publish,
-                    )) as events:
-                        async for event in events:
-                            queue.put_nowait(event)
-                    round_status = "cancelled" if cancelled.is_set() else "completed"
-                finally:
+                    await service.set_round_status(
+                        session_id, "running", user_id=user_id, round_id=round_id,
+                    )
                     try:
-                        if content.text or content.think or content.tool_call:
-                            service.append_events(session_id, [AgentEvent(
-                                role="assistant", content=content, partial=True,
-                                round_id=round_id, status=round_status,
-                            )], user_id=user_id)
-                    except Exception:
-                        round_status = "failed"
+                        # Old requests may have run before the process lost their results.
+                        # Pair them before entering the graph so they cannot be replayed.
+                        missing = pending_tool_calls(history)
+                        if missing:
+                            request = next(event for event in reversed(history)
+                                           if not event.partial and event.role == "assistant")
+                            recovered = [AgentEvent(
+                                role="tool", round_id=request.round_id,
+                                content=ToolContent(**call.model_dump(), result={
+                                    "error": "execution_outcome_unknown",
+                                    "message": "The tool may have executed, but its result was not saved.",
+                                }),
+                            ) for call in missing]
+                            await service.append_events(session_id, recovered, user_id=user_id)
+                            history.extend(recovered)
+                        if message is not None:
+                            message = message.model_copy(update={"round_id": round_id}, deep=True)
+                            await service.append_events(session_id, [message], user_id=user_id)
+                            history.append(message)
+
+                        async with aclosing(self._loop.stream(
+                            history, cancelled=cancelled, publish=publish,
+                        )) as events:
+                            async for event in events:
+                                queue.put_nowait(event)
+                    except BaseException as error:
+                        try:
+                            await finish_round("failed")
+                        except Exception as cleanup_error:
+                            error.add_note(f"Session cleanup also failed: {cleanup_error}")
                         raise
-                    finally:
-                        service.set_round_status(session_id, round_status, user_id=user_id)
-                        del self._active[key]
+                    else:
+                        await finish_round(
+                            "cancelled" if cancelled.is_set() and not final_answer_saved
+                            else "completed"
+                        )
+                finally:
+                    del self._active[key]
         finally:
             queue.put_nowait(None)

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import signal
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -79,7 +80,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(events[0].content.think, "Add the operands.")
         self.assertEqual(events[-1].content.think, "The sum is five.")
         self.assertEqual(events[-1].content.text, "The sum is **5**.\n")
-        self.assertEqual([event.role for event in runner.session_service.get_events("main")],
+        self.assertEqual([event.role for event in await runner.session_service.get_events("main")],
                          ["user", "assistant", "user", "assistant", "tool", "assistant"])
         first_request = completion.call_args_list[0].kwargs
         self.assertEqual(first_request["model"], "deepseek/deepseek-flash")
@@ -137,10 +138,10 @@ class RunnerTests(IsolatedAsyncioTestCase):
                 {"role": "user", "content": f"{user}'s question"},
             ])
         for user in ("Alice", "Bob"):
-            history = runner.session_service.get_events("shared", user_id=user.lower())
+            history = await runner.session_service.get_events("shared", user_id=user.lower())
             self.assertEqual([event.content.text for event in history],
                              [f"{user}'s question", f"{user}'s answer"])
-        self.assertEqual(runner.session_service.get_events("shared"), [])
+        self.assertEqual(await runner.session_service.get_events("shared"), [])
 
     def test_legacy_provider_configuration_is_rejected(self):
         with self.assertRaises(ValidationError):
@@ -149,7 +150,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
                 openai={"model": "openai/gpt-4o-mini", "api_key": "test-key"},
             )
 
-    async def test_tool_entry_and_retry_from_tool_result(self):
+    async def test_missing_tool_result_is_not_replayed_on_retry(self):
         executed = []
 
         def remember(number: int) -> int:
@@ -158,7 +159,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
             return number
 
         runner = Runner(Agent(tools=[remember]), self.config)
-        runner.session_service.append_events("restore", [
+        await runner.session_service.append_events("restore", [
             AgentEvent(role="user", content=UserContent(text="Remember 4")),
             AgentEvent(role="assistant", content=AssistantContent(tool_call=(
                 ToolCall(tool_call_id="call_1", name="remember", arguments={"number": 4}),
@@ -170,13 +171,74 @@ class RunnerTests(IsolatedAsyncioTestCase):
         ]) as completion:
             with self.assertRaisesRegex(RuntimeError, "temporary failure"):
                 await completed(runner.run("restore"))
-            self.assertEqual(runner.session_service.get_events("restore")[-1].role, "tool")
+            self.assertEqual((await runner.session_service.get_events("restore"))[-1].role, "tool")
             answer, = await completed(runner.run("restore"))
 
         self.assertEqual(answer.content.text, "Recorded")
-        self.assertEqual(executed, [4])
+        self.assertEqual(executed, [])
         self.assertTrue(all(call.kwargs["messages"][-1]["role"] == "tool"
                             for call in completion.call_args_list))
+        result = json.loads(completion.call_args.kwargs["messages"][-1]["content"])
+        self.assertEqual(result["error"], "execution_outcome_unknown")
+
+    async def test_recovery_preserves_real_results_and_accepts_normal_user_retry(self):
+        executed = []
+
+        def remember(number: int) -> int:
+            """Record a number and return it."""
+            executed.append(number)
+            return number
+
+        runner = Runner(Agent(tools=[remember]), self.config)
+        first = ToolCall(tool_call_id="saved", name="remember", arguments={"number": 1})
+        missing = ToolCall(tool_call_id="missing", name="remember", arguments={"number": 2})
+        await runner.session_service.append_events("restore", [
+            AgentEvent(role="user", content=UserContent(text="Remember both"), round_id="old"),
+            AgentEvent(role="assistant", content=AssistantContent(tool_call=(first, missing)),
+                       round_id="old"),
+            AgentEvent(role="tool", content=ToolContent(**first.model_dump(), result=1),
+                       round_id="old"),
+        ])
+        with patch("litellm.acompletion", side_effect=[
+            model_reply(text="The second outcome is unknown. Shall I try it again?"),
+            model_reply(calls=[("new", "remember", '{"number":2}')]),
+            model_reply(text="Recorded 2"),
+        ]) as completion:
+            await completed(runner.run("restore"))
+            self.assertEqual(executed, [])
+            events = await completed(runner.run("restore", "Yes, try the second again"))
+
+        self.assertEqual(executed, [2])
+        self.assertEqual([event.role for event in events], ["assistant", "tool", "assistant"])
+        messages = completion.call_args_list[0].kwargs["messages"]
+        self.assertEqual(json.loads(messages[-2]["content"]), 1)
+        self.assertEqual(json.loads(messages[-1]["content"])["error"], "execution_outcome_unknown")
+        self.assertIn("execution_outcome_unknown", messages[0]["content"])
+        history = await runner.session_service.get_events("restore")
+        tools = [event for event in history if event.role == "tool"]
+        self.assertEqual([event.content.tool_call_id for event in tools], ["saved", "missing", "new"])
+        self.assertEqual(tools[1].round_id, "old")
+        users = [event for event in history if event.role == "user"]
+        self.assertNotEqual(users[-1].round_id, "old")
+        self.assertTrue(users[-1].round_id)
+
+    async def test_partial_tool_arguments_are_never_executed_on_recovery(self):
+        runner = Runner(Agent(tools=[add_numbers]), self.config)
+        await runner.session_service.append_events("partial", [
+            AgentEvent(role="user", content=UserContent(text="Add two numbers")),
+            AgentEvent(role="assistant", partial=True, status="failed", content=AssistantContent(
+                text="Starting", tool_call=(ToolCall(
+                    tool_call_id="unfinished", name="add_numbers", arguments='{"a":',
+                ),),
+            )),
+        ])
+        with patch("litellm.acompletion", return_value=model_reply(text="Please repeat the numbers")) as llm:
+            await completed(runner.run("partial"))
+        self.assertEqual(llm.call_args.kwargs["messages"][-1], {
+            "role": "assistant", "content": "Starting",
+        })
+        self.assertFalse(any(event.role == "tool"
+                             for event in await runner.session_service.get_events("partial")))
 
     async def test_multiple_tool_results_include_failed_calls(self):
         runner = Runner(Agent(tools=[add_numbers]), self.config)
@@ -220,13 +282,13 @@ class RunnerTests(IsolatedAsyncioTestCase):
             self.assertTrue(first.partial)
             self.assertEqual(first.content.think, "plan")
             self.assertEqual(first.content.text, "Start")
-            self.assertEqual([e.role for e in runner.session_service.get_events("live")], ["user"])
+            self.assertEqual([e.role for e in await runner.session_service.get_events("live")], ["user"])
             release.set()
             events = [first]
             async for event in stream:
                 events.append(event)
                 if not event.partial:
-                    self.assertIn(event, runner.session_service.get_events("live"))
+                    self.assertIn(event, await runner.session_service.get_events("live"))
         saved = [event for event in events if not event.partial]
         self.assertEqual([e.role for e in saved], ["assistant", "tool", "tool", "assistant"])
         self.assertEqual(saved[0].content.text, "Start here")
@@ -237,7 +299,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(saved[2].content.tool_call_id, "second")
         self.assertIn("JSON object", saved[2].content.result["error"])
         runner.cancel("live")
-        self.assertEqual(runner.session_service.get_round_status("live"), "completed")
+        self.assertEqual(await runner.session_service.get_round_status("live"), "completed")
 
     async def test_cancel_drains_remaining_fragments_and_saves_before_correction(self):
         runner = Runner(Agent(), self.config)
@@ -271,7 +333,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
                 {"role": "assistant", "content": "12345"},
                 {"role": "user", "content": "Correction"},
             ])
-        interrupted, = [e for e in runner.session_service.get_events("cancel") if e.partial]
+        interrupted, = [e for e in await runner.session_service.get_events("cancel") if e.partial]
         self.assertEqual(interrupted.content, AssistantContent(text="12345", think="hidden" * 5))
         self.assertIsNotNone(interrupted.round_id)
         self.assertEqual(interrupted.round_id, delivered[0].round_id)
@@ -291,9 +353,9 @@ class RunnerTests(IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "broken stream"):
                 async for event in runner.run("broken", "Original"):
                     delivered.append(event)
-            self.assertEqual(runner.session_service.get_round_status("broken"), "failed")
+            self.assertEqual(await runner.session_service.get_round_status("broken"), "failed")
             await completed(runner.run("broken"))
-        interrupted, = [e for e in runner.session_service.get_events("broken") if e.partial]
+        interrupted, = [e for e in await runner.session_service.get_events("broken") if e.partial]
         self.assertEqual(interrupted.status, "failed")
         self.assertEqual(interrupted.content.text, "12345")
         self.assertEqual(interrupted.content.text, "".join(event.content.text for event in delivered))
@@ -310,16 +372,16 @@ class RunnerTests(IsolatedAsyncioTestCase):
         with patch("litellm.acompletion", return_value=truncated()):
             with self.assertRaisesRegex(RuntimeError, "without a finish reason"):
                 await completed(runner.run("truncated", "Original"))
-        self.assertEqual(runner.session_service.get_round_status("truncated"), "failed")
-        self.assertEqual(runner.session_service.get_events("truncated")[-1].content.text, "cut off")
+        self.assertEqual(await runner.session_service.get_round_status("truncated"), "failed")
+        self.assertEqual((await runner.session_service.get_events("truncated"))[-1].content.text, "cut off")
 
         service = runner.session_service
         append = service.append_events
 
-        def save(session_id, events, **kwargs):
+        async def save(session_id, events, **kwargs):
             if events[0].role == "assistant":
                 raise OSError("save failed")
-            append(session_id, events, **kwargs)
+            await append(session_id, events, **kwargs)
 
         with patch.object(service, "append_events", side_effect=save), patch(
             "litellm.acompletion", return_value=model_reply(text="Done"),
@@ -327,8 +389,146 @@ class RunnerTests(IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(OSError, "save failed"):
                 async for event in runner.run("unsaved", "Original"):
                     self.assertTrue(event.partial)
-        self.assertEqual(service.get_round_status("unsaved"), "failed")
-        self.assertEqual([e.role for e in service.get_events("unsaved")], ["user"])
+        self.assertEqual(await service.get_round_status("unsaved"), "failed")
+        self.assertEqual([e.role for e in await service.get_events("unsaved")], ["user"])
+
+    async def test_unsaved_tool_request_is_neither_delivered_nor_executed(self):
+        executed = []
+
+        def remember(number: int) -> int:
+            """Record a number and return it."""
+            executed.append(number)
+            return number
+
+        runner = Runner(Agent(tools=[remember]), self.config)
+        service = runner.session_service
+        append = service.append_events
+
+        async def save(session_id, events, **kwargs):
+            if events[0].role == "assistant" and not events[0].partial:
+                raise OSError("request save failed")
+            await append(session_id, events, **kwargs)
+
+        delivered = []
+        with patch.object(service, "append_events", side_effect=save), patch(
+            "litellm.acompletion",
+            return_value=model_reply(calls=[("request", "remember", '{"number":1}')]),
+        ):
+            with self.assertRaisesRegex(OSError, "request save failed"):
+                async for event in runner.run("unsaved", "Remember 1"):
+                    delivered.append(event)
+        self.assertTrue(delivered)
+        self.assertTrue(all(event.partial for event in delivered))
+        self.assertEqual(executed, [])
+        history = await service.get_events("unsaved")
+        self.assertFalse(any(event.role == "assistant" and not event.partial for event in history))
+        self.assertEqual(await service.get_round_status("unsaved"), "failed")
+
+    async def test_cleanup_binding_errors_preserve_original_connection_failure(self):
+        runner = Runner(Agent(), self.config)
+        service = runner.session_service
+        append = service.append_events
+        update = service.set_round_status
+        invalid = False
+
+        async def save_events(session_id, events, **kwargs):
+            nonlocal invalid
+            if invalid:
+                raise RuntimeError("binding invalid")
+            if events[0].role == "assistant" and not events[0].partial:
+                invalid = True
+                raise OSError("connection lost")
+            await append(session_id, events, **kwargs)
+
+        async def save_status(session_id, status, **kwargs):
+            if invalid:
+                raise RuntimeError("binding invalid")
+            await update(session_id, status, **kwargs)
+
+        delivered = []
+        with (
+            patch.object(service, "append_events", side_effect=save_events),
+            patch.object(service, "set_round_status", side_effect=save_status),
+            patch("litellm.acompletion", return_value=model_reply(text="Unsaved answer")),
+        ):
+            with self.assertRaisesRegex(OSError, "connection lost") as failure:
+                async for event in runner.run("lost", "Question"):
+                    delivered.append(event)
+        self.assertTrue(delivered)
+        self.assertTrue(all(event.partial for event in delivered))
+        self.assertTrue(any("binding invalid" in note for note in failure.exception.__notes__))
+        self.assertEqual([event.role for event in await service.get_events("lost")], ["user"])
+        self.assertEqual(await service.get_round_status("lost"), "running")
+
+    async def test_unsaved_tool_result_reports_error_and_is_not_delivered(self):
+        runner = Runner(Agent(tools=[add_numbers]), self.config)
+        service = runner.session_service
+        append = service.append_events
+
+        async def save(session_id, events, **kwargs):
+            if events[0].role == "tool":
+                raise OSError("result save failed")
+            await append(session_id, events, **kwargs)
+
+        delivered = []
+        with patch.object(service, "append_events", side_effect=save), patch(
+            "litellm.acompletion",
+            return_value=model_reply(calls=[("request", "add_numbers", '{"a":1,"b":2}')]),
+        ) as llm:
+            with self.assertRaisesRegex(OSError, "result save failed"):
+                async for event in runner.run("unsaved", "Add 1 and 2"):
+                    delivered.append(event)
+            llm.assert_awaited_once()
+        self.assertFalse(any(event.role == "tool" for event in delivered))
+        self.assertEqual([event.role for event in await service.get_events("unsaved")],
+                         ["user", "assistant"])
+        self.assertEqual(await service.get_round_status("unsaved"), "failed")
+
+    async def test_final_status_save_failure_is_reported_after_answer_is_saved(self):
+        runner = Runner(Agent(), self.config)
+        service = runner.session_service
+        update = service.set_round_status
+
+        async def save(session_id, status, **kwargs):
+            if status == "completed":
+                raise OSError("status save failed")
+            await update(session_id, status, **kwargs)
+
+        delivered = []
+        with patch.object(service, "set_round_status", side_effect=save), patch(
+            "litellm.acompletion", return_value=model_reply(text="Saved answer"),
+        ):
+            with self.assertRaisesRegex(OSError, "status save failed"):
+                async for event in runner.run("status", "Question"):
+                    delivered.append(event)
+        answer = (await service.get_events("status"))[-1]
+        self.assertFalse(answer.partial)
+        self.assertEqual(answer.content.text, "Saved answer")
+        self.assertIn(answer, delivered)
+
+    async def test_cancel_after_final_answer_save_preserves_completed_status(self):
+        runner = Runner(Agent(), self.config)
+        service = runner.session_service
+        update = service.set_round_status
+        saving_status = asyncio.Event()
+        release = asyncio.Event()
+
+        async def save(session_id, status, **kwargs):
+            if status == "completed":
+                saving_status.set()
+                await release.wait()
+            await update(session_id, status, **kwargs)
+
+        with patch.object(service, "set_round_status", side_effect=save), patch(
+            "litellm.acompletion", return_value=model_reply(text="Complete"),
+        ):
+            result = asyncio.create_task(completed(runner.run("late", "Question")))
+            await asyncio.wait_for(saving_status.wait(), timeout=3)
+            runner.cancel("late")
+            release.set()
+            answer, = await result
+        self.assertEqual(answer.content.text, "Complete")
+        self.assertEqual(await service.get_round_status("late"), "completed")
 
     async def test_cancel_waits_for_started_tool_and_records_skipped_calls(self):
         loop = asyncio.get_running_loop()
@@ -359,7 +559,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual((first.content.tool_call_id, first.content.result), ("a", 1))
         self.assertEqual((second.content.tool_call_id, second.content.result),
                          ("b", {"error": "cancelled"}))
-        self.assertEqual(runner.session_service.get_round_status("tools"), "cancelled")
+        self.assertEqual(await runner.session_service.get_round_status("tools"), "cancelled")
 
     async def test_cancel_is_scoped_to_user_and_session(self):
         runner = Runner(Agent(), self.config)
@@ -387,20 +587,20 @@ class RunnerTests(IsolatedAsyncioTestCase):
             runner.cancel("shared", user_id="alice")
             runner.cancel("shared", user_id="alice")
             self.assertEqual([event async for event in alice], [])
-            self.assertEqual(runner.session_service.get_round_status("shared", user_id="alice"),
+            self.assertEqual(await runner.session_service.get_round_status("shared", user_id="alice"),
                              "cancelled")
             release.set()
             answer, = await completed(bob)
             self.assertEqual(answer.content.text, "Start end")
-            self.assertEqual(runner.session_service.get_round_status("shared", user_id="bob"),
+            self.assertEqual(await runner.session_service.get_round_status("shared", user_id="bob"),
                              "completed")
 
             result = asyncio.create_task(completed(runner.run("empty", "Go")))
             await entered.wait()
             runner.cancel("empty")
             self.assertEqual(await result, [])
-            self.assertEqual([e.role for e in runner.session_service.get_events("empty")], ["user"])
-            self.assertEqual(runner.session_service.get_round_status("empty"), "cancelled")
+            self.assertEqual([e.role for e in await runner.session_service.get_events("empty")], ["user"])
+            self.assertEqual(await runner.session_service.get_round_status("empty"), "cancelled")
 
     async def test_cli_prints_each_delta_once_and_ctrl_c_returns_to_input(self):
         runner = Runner(Agent(), self.config)
@@ -428,7 +628,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(writes.count("Agent > Hello"), 1)
         self.assertEqual(writes.count("Agent > Keep"), 1)
         self.assertIn("已停止本轮。", writes)
-        self.assertEqual(runner.session_service.get_events("cli")[-1].content,
+        self.assertEqual((await runner.session_service.get_events("cli"))[-1].content,
                          AssistantContent(text="Keep", think="hidden"))
 
     def test_event_validation_and_json_round_trip(self):

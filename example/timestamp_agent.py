@@ -1,9 +1,11 @@
-"""A small agent that uses a tool to get the current Unix timestamp."""
+"""A timestamp agent that persists its conversation in PostgreSQL."""
 
 import asyncio
+import os
 from time import time
 
 from lgagent import Agent, Runner, RunnerConfig
+from lgagent.utils.session.postgres import PostgresSessionService
 
 
 def get_current_timestamp() -> float:
@@ -19,10 +21,15 @@ async def main() -> None:
         ),
         tools=[get_current_timestamp],
     )
-    runner = Runner(agent, config=RunnerConfig.from_file())
-
-    async for event in runner.run("timestamp-demo", "现在的 Unix 时间戳是多少？"):
-        print(event.model_dump_json(exclude_defaults=True), flush=True)
+    service = PostgresSessionService(os.environ.get(
+        "DATABASE_URL", "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres",
+    ))
+    try:
+        runner = Runner(agent, config=RunnerConfig.from_file(), session_service=service)
+        async for event in runner.run("timestamp-demo", "现在的 Unix 时间戳是多少？"):
+            print(event.model_dump_json(exclude_defaults=True), flush=True)
+    finally:
+        await service.aclose()
 
 
 if __name__ == "__main__":

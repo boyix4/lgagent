@@ -43,9 +43,9 @@ extra_body = { thinking = { type = "disabled" } }
 | --- | --- | --- |
 | Runner | `lgagent/runner/` | 接收 Agent、配置和用户消息。异步交付事件，按 `user_id` 和 `session_id` 保存完整事件及中断前交付的内容。 |
 | Agent | `lgagent/agent/` | 保存 instruction 和注册的同步 Python 函数。根据函数签名、类型注解和文档字符串生成工具定义。工具接受关键字参数并返回可序列化为 JSON 的值。 |
-| Loop | `lgagent/loop/` | LangGraph 根据会话事件决定是否调用模型或继续未执行的工具。模型节点聚合增量，工具节点逐条返回结果。 |
+| Loop | `lgagent/loop/` | LangGraph 根据会话事件调用模型和执行新生成的工具请求。模型节点聚合增量，工具节点逐条返回结果。 |
 
-公共事件、配置与内存 session service 位于 `lgagent/utils/`。
+公共事件、配置与会话服务位于 `lgagent/utils/`。
 
 ## 事件规范
 
@@ -57,16 +57,27 @@ extra_body = { thinking = { type = "disabled" } }
 | `tool` | `ToolContent` | `tool_call_id`、`name`、`arguments`、`result` |
 | `assistant` | `AssistantContent` | `text` 保存模型返回的原始文本，`think` 保存推理内容，`tool_call` 保存工具调用。同一条事件可以同时包含三者。 |
 
-同一条 `tool_call` 事件可以包含多个函数调用。每个工具结果使用对应的 `tool_call_id`。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。本地内存会话随进程退出而丢失。
+同一条 `tool_call` 事件可以包含多个函数调用。每个工具结果使用对应的 `tool_call_id`。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。默认内存会话随进程退出而丢失。
 
-助手增量带有 `partial=True`，按流中的顺序交付。增量中的工具调用有 `index`，用于拼接同一次模型响应中交错到达的调用片段。完整助手事件和工具结果在保存后以 `partial=False` 交付。取消或断流时，会话用一条 `partial=True` 的助手事件保存当前响应全部交付的内容，并记录 `round_id` 和 `status`。同一次执行产生的助手增量、完整助手消息和工具结果使用相同 `round_id`，显式重试会生成新的标识。后续模型请求按助手角色回放其中的文本。
+助手增量带有 `partial=True`，按流中的顺序交付。增量中的工具调用有 `index`，用于拼接同一次模型响应中交错到达的调用片段。完整助手事件和工具结果在保存后以 `partial=False` 交付，工具请求保存成功后才执行。取消或断流时，会话用一条 `partial=True` 的助手事件保存当前响应全部交付的内容，并记录 `round_id` 和 `status`。同一次执行产生的用户输入、助手增量、完整助手消息和工具结果使用相同 `round_id`，显式重试会生成新的标识且不重复保存原用户输入。后续模型请求按助手角色回放中断事件中的文本。
 
 ## 自定义 Agent
 
-`example/timestamp_agent.py` 展示如何注册获取当前 Unix 秒级时间戳的工具。准备好根目录的 `config.local.toml` 后，在项目根目录运行：
+`example/timestamp_agent.py` 展示如何注册获取当前 Unix 秒级时间戳的工具，并把会话持久化到 PostgreSQL。默认免密连接本机 `127.0.0.1:5432`，用户名和数据库名均为 `postgres`；可通过 `DATABASE_URL` 环境变量覆盖。准备好根目录的 `config.local.toml`，并按下方“会话服务”说明初始化数据库表后，在项目根目录运行：
 
 ```powershell
+python -m pip install -e ".[postgres]"
 python example/timestamp_agent.py
+```
+
+样例使用匿名会话 `timestamp-demo`，重复运行会读取并追加同一会话的历史，退出时关闭连接池。在默认数据库中执行以下 SQL 可查看它保存的事件：
+
+```sql
+SELECT e.seq, e.round_id, e.payload, e.created_at
+FROM public.session_events AS e
+JOIN public.sessions AS s ON s.id = e.session_pk
+WHERE s.user_id IS NULL AND s.session_id = 'timestamp-demo'
+ORDER BY e.seq;
 ```
 
 下面的代码展示如何注册普通 Python 函数作为 Agent 工具：
@@ -95,8 +106,69 @@ async def main():
 asyncio.run(main())
 ```
 
-界面的停止按钮或其他 asyncio 任务可调用 `runner.cancel("demo", user_id="alice")` 请求停止该会话的当前运行。请求停止后继续消费事件，缓冲中的内容仍会返回。事件流结束时，loop 已停止，中断内容和轮次状态已保存。可通过 `runner.session_service.get_round_status("demo", user_id="alice")` 查询状态。执行失败时，事件流先交付剩余片段，完成保存后抛出异常。
+界面的停止按钮或其他 asyncio 任务可调用 `runner.cancel("demo", user_id="alice")` 请求停止该会话的当前运行。请求停止后继续消费事件，缓冲中的内容仍会返回。已启动的同步工具等待返回并保存真实结果，尚未启动的调用保存取消结果。事件流正常结束时，中断内容和轮次状态已保存；存储失败会抛出异常。可通过 `await runner.session_service.get_round_status("demo", user_id="alice")` 查询状态。模型失败时，事件流先交付剩余片段，再保存中断内容并抛出异常。
 
-续聊、重试和查询历史时，使用相同的 `session_id` 和 `user_id`。省略 `message` 可重试失败的轮次，取消后的轮次从新消息开始。用 `runner.session_service.get_events("demo", user_id="alice")` 查看已保存的历史。
+续聊、重试和查询历史时，使用相同的 `session_id` 和 `user_id`。省略 `message` 可重试失败的轮次，取消后的轮次从新消息开始。用 `await runner.session_service.get_events("demo", user_id="alice")` 查看已保存的历史。
 
-运行 `python -m unittest discover -s tests -v`，测试使用 LangGraph 和模拟的模型响应，无需 API key。
+## 会话服务
+
+`BaseSessionService` 定义 `locked`、`get_events`、`get_round_status`、`append_events`、`set_round_status` 和 `aclose`。读写及关闭均使用 `await`，`locked` 使用 `async with`。默认使用 `InMemorySessionService`；也可以通过 `Runner(..., session_service=service)` 显式注入服务。历史读取返回深复制，匿名身份和每个字符串用户各自隔离；标识不可为空白，大小写和首尾空格保持原值。
+
+```python
+from lgagent import AgentEvent, InMemorySessionService, UserContent
+
+service = InMemorySessionService()
+async with service.locked("demo", user_id="alice"):
+    await service.set_round_status("demo", "running", user_id="alice", round_id="a" * 32)
+    await service.append_events("demo", [
+        AgentEvent(role="user", content=UserContent(text="你好"), round_id="a" * 32),
+    ], user_id="alice")
+    history = await service.get_events("demo", user_id="alice")
+await service.aclose()
+```
+
+PostgreSQL 使用可选依赖：
+
+```powershell
+python -m pip install -e ".[postgres]"
+```
+
+部署时由**一个初始化进程**创建表，再启动 worker。首版使用两张表，无旧数据库迁移；worker 不自动运行 DDL。初始化示例：
+
+```python
+import asyncio
+import os
+from lgagent.utils.session.postgres import PostgresSessionService
+
+async def initialize():
+    service = PostgresSessionService(os.environ["DATABASE_URL"])
+    try:
+        await service.initialize()
+    finally:
+        await service.aclose()
+
+asyncio.run(initialize())
+```
+
+`DATABASE_URL` 使用 `postgresql+asyncpg://用户:密码@主机:5432/数据库`。运行时沿用显式注入：
+
+```python
+service = PostgresSessionService(database_url, pool_size=5, max_overflow=0, pool_timeout=10)
+try:
+    runner = Runner(agent, config=config, session_service=service)
+    async for event in runner.run("demo", "你好", user_id="alice"):
+        print(event.model_dump_json())
+finally:
+    # 先结束所有在途执行，再关闭调用方创建的服务。
+    await service.aclose()
+```
+
+同一会话通过连接级 advisory lock 互斥，被占用时立即报告忙碌；不同会话可以并行。需要 PostgreSQL 直连或会话池，不能使用事务池。连接在一轮执行期间持续占用，事件批次和状态分别使用短事务；连接池等待有超时。连接失效或提交结果不确定时结束本轮，不换连接续写。
+
+会话与事件记录 UTC 创建时间。事件追加、状态更新和遗留状态校正成功后刷新会话 `updated_at`，普通读取及回滚不刷新。历史始终按 `seq` 排序。
+
+事件与状态分开提交：最终答复可能已保存，而状态仍是 `running`。下次取得锁后，服务只检查当前 `round_id` 的最后一个事件：完整无工具调用的助手事件恢复为 `completed`，中断助手事件恢复其 `cancelled`/`failed`，其他情况（包括本轮尚无事件）记为 `failed`。读取历史或状态不会触发校正。已保存的终态保持不变。
+
+恢复时，已保存的完整工具请求若缺少结果，会先补同 `tool_call_id` 的 `{"error": "execution_outcome_unknown", ...}` 通知，表示工具可能已执行而结果未保存，再进入正常模型流程。旧请求不会被程序直接重放，已保存结果会保留，半截 `partial` 调用不会执行。Prompt 要求模型说明未知结果并询问用户；用户可用普通消息要求重新执行，模型生成的新调用沿用常规工具流程。这是 Prompt 约定，不是执行器级的绝对重试保证。
+
+运行 `python -m unittest discover -s tests -v`，模型响应使用模拟，无需 API key。真实 PostgreSQL 测试默认跳过。取得专用测试库后，安装 `.[postgres]` 并设置 `LGAGENT_TEST_POSTGRES_URL`，再运行相同命令；URL 使用 `postgresql+asyncpg://...`。数据库账号需要创建 schema 的权限，每项测试创建并清理自己的随机 schema。可设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，让测试导入 LiteLLM 时直接使用本地模型信息。

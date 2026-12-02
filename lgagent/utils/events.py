@@ -50,7 +50,7 @@ class AssistantContent(EventModel):
         )
 
 
-RoundStatus = Literal["completed", "cancelled", "failed"]
+RoundStatus = Literal["running", "completed", "cancelled", "failed"]
 
 
 class AgentEvent(EventModel):

@@ -3,6 +3,7 @@ from .runner import Runner
 from .utils import (
     AgentEvent,
     AssistantContent,
+    BaseSessionService,
     InMemorySessionService,
     LoopConfig,
     ModelConfig,
@@ -16,6 +17,7 @@ __all__ = [
     "Agent",
     "AgentEvent",
     "AssistantContent",
+    "BaseSessionService",
     "InMemorySessionService",
     "LoopConfig",
     "ModelConfig",

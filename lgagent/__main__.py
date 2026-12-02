@@ -76,7 +76,7 @@ async def _chat(runner: Runner, user_id: str | None) -> None:
                 print()
         if failure is not None:
             print(f"执行失败 ({type(failure).__name__})。可输入 /retry 重试。", file=sys.stderr)
-        elif runner.session_service.get_round_status("cli", user_id=user_id) == "cancelled":
+        elif await runner.session_service.get_round_status("cli", user_id=user_id) == "cancelled":
             print("已停止本轮。")
 
 

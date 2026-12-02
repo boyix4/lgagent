@@ -1,5 +1,5 @@
 import asyncio
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from copy import deepcopy
 import json
@@ -23,10 +23,17 @@ class LoopState(TypedDict):
 
 class LoopContext(TypedDict):
     cancelled: asyncio.Event
-    publish: Callable[[AgentEvent], AgentEvent]
+    publish: Callable[[AgentEvent], Awaitable[AgentEvent]]
 
 
 TOOL_INSTRUCTION = "Use the registered functions when needed through the API's tool calls."
+RECOVERY_INSTRUCTION = (
+    "A tool result marked execution_outcome_unknown means the tool may already have executed, "
+    "but its result was not saved. Preserve known results. Explain which outcomes are unknown "
+    "and ask the user whether to execute those tools again; do not repeat them on your own. "
+    "Use the user's ordinary messages to decide whether to make a new tool call or continue "
+    "with another topic."
+)
 
 
 def _after_llm(state: LoopState) -> Literal["tool", "__end__"]:
@@ -103,7 +110,7 @@ class AgentLoop:
         events: list[AgentEvent],
         *,
         cancelled: asyncio.Event,
-        publish: Callable[[AgentEvent], AgentEvent],
+        publish: Callable[[AgentEvent], Awaitable[AgentEvent]],
     ) -> AsyncIterator[AgentEvent]:
         async with aclosing(self._graph.astream(
             {"events": events},
@@ -125,7 +132,7 @@ class AgentLoop:
             await asyncio.wait((model, stop), return_when=asyncio.FIRST_COMPLETED)
             if cancelled.is_set():
                 return {"events": []}
-            event = runtime.context["publish"](
+            event = await runtime.context["publish"](
                 AgentEvent(role="assistant", content=model.result()),
             )
             runtime.stream_writer(event)
@@ -139,7 +146,7 @@ class AgentLoop:
         self, history: list[AgentEvent], runtime: Runtime[LoopContext],
     ) -> AssistantContent:
         config = self._config.llm
-        instruction = TOOL_INSTRUCTION
+        instruction = f"{TOOL_INSTRUCTION}\n{RECOVERY_INSTRUCTION}"
         request_options: dict[str, Any] = deepcopy(config.completion_options)
         if config.json_mode:
             instruction += " Respond to the user with a JSON object."
@@ -188,7 +195,7 @@ class AgentLoop:
                 )
                 if fragment.text or fragment.think or fragment.tool_call:
                     content = content.append_delta(fragment)
-                    runtime.stream_writer(publish(
+                    runtime.stream_writer(await publish(
                         AgentEvent(role="assistant", content=fragment, partial=True),
                     ))
                 if choice.finish_reason:
@@ -229,7 +236,7 @@ class AgentLoop:
                     result = json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
                 except Exception as error:
                     result = {"error": f"{type(error).__name__}: {error}"}
-            event = publish(AgentEvent(
+            event = await publish(AgentEvent(
                 role="tool",
                 content=ToolContent(**call.model_dump(), result=result),
             ))
