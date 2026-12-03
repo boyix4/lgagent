@@ -1,0 +1,333 @@
+"""MCP configuration and a Runner-owned runtime with session-scoped connections."""
+
+import asyncio
+from collections.abc import Callable, Iterable
+from contextlib import AsyncExitStack
+from copy import deepcopy
+from datetime import timedelta
+from http import HTTPStatus
+import re
+from time import monotonic
+from typing import Any, Literal, Self
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+
+SessionKey = tuple[str | None, str]  # (user_id, session_id)
+
+MCP_TOOL_SCHEMAS = (
+    {
+        "type": "function",
+        "function": {
+            "name": "discover_mcp_tools",
+            "description": (
+                "Find MCP tools by server and keywords. Returns their names, descriptions, "
+                "and input schemas. Reuse these definitions in later turns. "
+                "Use an empty query to browse. If has_more is true and you need more tools, "
+                "call again with offset=next_offset and the same server and query. "
+                "Start at offset 0 when changing the server or query."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "query": {"type": "string", "default": ""},
+                    "limit": {"type": "integer", "minimum": 1, "default": 20},
+                    "offset": {"type": "integer", "minimum": 0, "default": 0},
+                },
+                "required": ["server"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "call_mcp_tool",
+            "description": (
+                "Execute a previously discovered MCP tool using its input schema. "
+                "Supply the server, original tool name, and argument object."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "tool": {"type": "string"},
+                    "arguments": {"type": "object", "additionalProperties": True},
+                },
+                "required": ["server", "tool", "arguments"],
+                "additionalProperties": False,
+            },
+        },
+    },
+)
+
+
+class MCPTools(BaseModel):
+    """One MCP server. Construction performs no I/O; pass instances to Agent.tools."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    name: str
+    description: str
+    transport: Literal["stdio", "streamable_http"] = "streamable_http"
+    url: str | None = None
+    headers: dict[str, str] = Field(default_factory=dict, repr=False)
+    command: str | None = None
+    args: tuple[str, ...] = ()
+    env: dict[str, str] | None = Field(default=None, repr=False)
+    cwd: str | None = None
+    timeout_seconds: float = Field(default=30, gt=0, allow_inf_nan=False)
+    catalog_ttl_seconds: float = Field(default=300, ge=0, allow_inf_nan=False)
+    discovery_limit: int = Field(default=20, ge=1)
+
+    @field_validator("name", "description")
+    @classmethod
+    def nonblank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("MCP server name and description must be non-empty")
+        return value.strip()
+
+    @model_validator(mode="after")
+    def check_transport(self) -> Self:
+        if self.transport == "stdio":
+            if not self.command or not self.command.strip():
+                raise ValueError("stdio requires a non-empty command")
+            if self.url is not None or self.headers:
+                raise ValueError("stdio does not accept url or headers")
+        else:
+            if not self.url or not self.url.startswith(("http://", "https://")):
+                raise ValueError("streamable_http requires an HTTP(S) url")
+            if self.command is not None or self.args or self.env is not None or self.cwd is not None:
+                raise ValueError("streamable_http does not accept command, args, env, or cwd")
+        return self
+
+
+class _Connection:
+    """Enter and exit the SDK's AnyIO contexts in the same long-lived owner task."""
+
+    def __init__(self, config: MCPTools, invalidate: Callable[[], None]) -> None:
+        self.ready: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        self.stop = asyncio.Event()
+        self.task = asyncio.create_task(self._serve(config, invalidate))
+
+    async def _serve(self, config: MCPTools, invalidate: Callable[[], None]) -> None:
+        try:
+            from mcp import ClientSession, StdioServerParameters
+            from mcp.client.stdio import stdio_client
+            from mcp.client.streamable_http import streamable_http_client
+            from mcp.types import ServerNotification, ToolListChangedNotification
+
+            async def on_message(message: Any) -> None:
+                if isinstance(message, ServerNotification) and isinstance(
+                    message.root, ToolListChangedNotification,
+                ):
+                    invalidate()
+
+            async with AsyncExitStack() as stack:
+                if config.transport == "stdio":
+                    transport = stdio_client(StdioServerParameters(
+                        command=config.command, args=list(config.args), env=config.env, cwd=config.cwd,
+                    ))
+                else:
+                    import httpx
+
+                    client = await stack.enter_async_context(httpx.AsyncClient(
+                        headers=config.headers, timeout=config.timeout_seconds,
+                    ))
+                    transport = streamable_http_client(config.url, http_client=client)
+                streams = await stack.enter_async_context(transport)
+                session = await stack.enter_async_context(ClientSession(
+                    streams[0], streams[1],
+                    read_timeout_seconds=timedelta(seconds=config.timeout_seconds),
+                    message_handler=on_message,
+                ))
+                await asyncio.wait_for(session.initialize(), config.timeout_seconds)
+                self.ready.set_result(session)
+                await self.stop.wait()
+        except BaseException as error:
+            if not self.ready.done():
+                if isinstance(error, ModuleNotFoundError) and error.name == "mcp":
+                    error = RuntimeError('Install MCP support with: pip install -e ".[mcp]"')
+                self.ready.set_exception(error)
+            else:
+                raise
+
+    async def aclose(self) -> None:
+        self.stop.set()
+        await self.task
+        # Retrieve initialization errors even if the requesting task was cancelled.
+        if self.ready.done() and not self.ready.cancelled():
+            self.ready.exception()
+
+
+class MCPManager:
+    """Cache server catalogs and retain discovered definitions per conversation."""
+
+    def __init__(self, servers: Iterable[MCPTools]) -> None:
+        self._servers = {server.name: server for server in servers}
+        self._connections: dict[tuple[SessionKey, str], _Connection] = {}
+        self._catalogs: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
+        self._catalog_locks = {name: asyncio.Lock() for name in self._servers}
+        self._versions = {name: 0 for name in self._servers}
+        self._discovered: dict[SessionKey, dict[tuple[str, str], dict[str, Any]]] = {}
+        self._closed = False
+
+    def _invalidate(self, server: str) -> None:
+        self._catalogs.pop(server, None)
+        self._versions[server] += 1
+
+    async def _session(self, key: SessionKey, server: str) -> Any:
+        if self._closed:
+            raise RuntimeError("MCPManager is closed")
+        connection_key = (key, server)
+        connection = self._connections.get(connection_key)
+        if connection is not None and connection.task.done():
+            del self._connections[connection_key]
+            self._invalidate(server)
+            await connection.aclose()
+            connection = None
+        if connection is None:
+            connection = _Connection(self._servers[server], lambda: self._invalidate(server))
+            self._connections[connection_key] = connection
+        return await asyncio.shield(connection.ready)
+
+    async def _catalog(self, key: SessionKey, server: str) -> dict[str, dict[str, Any]]:
+        config = self._servers[server]
+        async with self._catalog_locks[server]:
+            cached = self._catalogs.get(server)
+            if cached is not None and monotonic() - cached[0] < config.catalog_ttl_seconds:
+                return cached[1]
+            session = await self._session(key, server)
+            version = self._versions[server]
+            tools: dict[str, dict[str, Any]] = {}
+            cursor = None
+            cursors: set[str] = set()
+            async with asyncio.timeout(config.timeout_seconds):
+                while True:
+                    page = await session.list_tools(cursor=cursor)
+                    for tool in page.tools:
+                        if tool.name in tools:
+                            raise ValueError(f"Duplicate MCP tool name {tool.name!r}")
+                        tools[tool.name] = tool.model_dump(
+                            mode="json", exclude_none=True,
+                            include={"name", "description", "inputSchema", "outputSchema"},
+                        )
+                    cursor = page.nextCursor
+                    if cursor is None:
+                        break
+                    if cursor in cursors:
+                        raise ValueError("MCP server returned a repeated tools/list cursor")
+                    cursors.add(cursor)
+            if self._versions[server] != version:
+                raise ValueError("MCP directory changed while loading; discover again")
+            self._catalogs[server] = (monotonic(), tools)
+            return tools
+
+    async def execute(self, key: SessionKey, name: str, arguments: dict[str, Any]) -> Any:
+        """Dispatch the two fixed model-facing tools; never replay a remote call."""
+        if self._closed:
+            raise RuntimeError("MCPManager is closed")
+        from jsonschema import validate
+        from referencing import Registry
+
+        schema = next(schema for schema in MCP_TOOL_SCHEMAS if schema["function"]["name"] == name)
+        validate(arguments, schema["function"]["parameters"], registry=Registry())
+        server = arguments["server"]
+        if server not in self._servers:
+            raise ValueError(f"Unknown MCP server {server!r}")
+        if name == "discover_mcp_tools":
+            return await self._discover(key, **arguments)
+        return await self._call(key, **arguments)
+
+    async def _discover(
+        self, key: SessionKey, server: str, query: str = "", limit: int = 20, offset: int = 0,
+    ) -> dict[str, Any]:
+        catalog = await self._catalog(key, server)
+        terms = re.findall(r"\w+", query.casefold())
+        matches = []
+        for tool in catalog.values():
+            text = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", tool["name"])
+            text = f"{tool['name']} {text.replace('_', ' ')} {tool.get('description', '')}".casefold()
+            score = sum(term in text for term in terms)
+            if score or not terms:
+                matches.append((score, tool))
+        matches.sort(key=lambda item: (-item[0], item[1]["name"]))
+        limit = min(limit, self._servers[server].discovery_limit)
+        page = matches[offset:offset + limit]
+        next_offset = offset + len(page)
+        has_more = next_offset < len(matches)
+        return {
+            "server": server,
+            "tools": deepcopy([tool for _, tool in page]),
+            "has_more": has_more,
+            "next_offset": next_offset if has_more else None,
+        }
+
+    async def _call(
+        self, key: SessionKey, server: str, tool: str, arguments: dict[str, Any],
+    ) -> dict[str, Any]:
+        from jsonschema import validate
+        from mcp.shared.exceptions import McpError
+        from mcp.types import (
+            CONNECTION_CLOSED, CallToolRequest, CallToolRequestParams, CallToolResult, ClientRequest,
+        )
+        from referencing import Registry
+
+        known = self._discovered.get(key, {}).get((server, tool))
+        if known is None:
+            return {"error": "tool_not_discovered", "message": "Discover this tool before calling it."}
+        session = await self._session(key, server)
+        catalog = await self._catalog(key, server)
+        if catalog.get(tool) != known:
+            self._discovered[key].pop((server, tool), None)
+            return {"error": "tool_definition_changed", "message": "Discover this tool again."}
+        validate(arguments, known["inputSchema"], registry=Registry())
+        try:
+            async with asyncio.timeout(self._servers[server].timeout_seconds):
+                # The SDK's call_tool helper can re-list tools and uses a separate
+                # connection-local schema cache. Use our shared catalog for validation.
+                response = await session.send_request(
+                    ClientRequest(CallToolRequest(params=CallToolRequestParams(name=tool, arguments=arguments))),
+                    CallToolResult,
+                )
+                if not response.isError and "outputSchema" in known:
+                    validate(response.structuredContent, known["outputSchema"], registry=Registry())
+        except Exception as error:
+            if isinstance(error, McpError) and error.error.code not in (
+                HTTPStatus.REQUEST_TIMEOUT, CONNECTION_CLOSED,
+            ):
+                return {"error": "mcp_error", "code": error.error.code, "message": error.error.message}
+            # A lost response cannot prove that a remote mutation did not happen.
+            return {
+                "error": "execution_outcome_unknown",
+                "message": "The MCP tool may have executed, but its result could not be obtained.",
+                "server": server,
+                "tool": tool,
+            }
+        result = response.model_dump(mode="json", exclude_none=True)
+        for block in result.get("content", []):
+            if block["type"] in ("image", "audio"):
+                block.pop("data", None)
+                block["unsupported"] = True
+            elif block["type"] == "resource" and "blob" in block["resource"]:
+                block["resource"].pop("blob")
+                block["unsupported"] = True
+        return result
+
+    def remember(self, key: SessionKey, result: dict[str, Any]) -> None:
+        """Commit discovery only after its tool-result event has been saved."""
+        known = self._discovered.setdefault(key, {})
+        for tool in result["tools"]:
+            known[(result["server"], tool["name"])] = deepcopy(tool)
+
+    async def aclose(self) -> None:
+        self._closed = True
+        connections = list(self._connections.values())
+        self._connections.clear()
+        self._discovered.clear()
+        self._catalogs.clear()
+        results = await asyncio.gather(*(connection.aclose() for connection in connections), return_exceptions=True)
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise BaseExceptionGroup("Failed to close MCP connections", errors)

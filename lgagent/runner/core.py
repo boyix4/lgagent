@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from ..agent import Agent
 from ..loop import AgentLoop
+from ..mcp import MCPManager
 from ..utils.config import RunnerConfig
 from ..utils.events import (
     AgentEvent, AssistantContent, RoundStatus, ToolContent, UserContent, pending_tool_calls,
@@ -24,8 +25,32 @@ class Runner:
         self.session_service = (
             session_service if session_service is not None else InMemorySessionService()
         )
+        self._owns_session_service = session_service is None
         self._loop = AgentLoop(self.agent, self.config)
         self._active: dict[tuple[str | None, str], asyncio.Event] = {}
+        self.mcp = MCPManager(self.agent.mcp_tools.values())
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    async def __aenter__(self) -> "Runner":
+        if self._closed:
+            raise RuntimeError("Runner is closed")
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        """Finish active runs, close MCP connections, and release owned session storage."""
+        self._closed = True
+        for cancelled in self._active.values():
+            cancelled.set()
+        await asyncio.gather(*self._tasks, return_exceptions=True)
+        try:
+            await self.mcp.aclose()
+        finally:
+            if self._owns_session_service:
+                await self.session_service.aclose()
 
     def cancel(self, session_id: str, *, user_id: str | None = None) -> None:
         """Request that the active run stop. Keep consuming run() until it ends."""
@@ -41,6 +66,8 @@ class Runner:
         user_id: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         """Stream generated events. Omit message to resume an unfinished round."""
+        if self._closed:
+            raise RuntimeError("Runner is closed")
         if isinstance(message, str):
             message = AgentEvent(author=self.agent.name, role="user", content=UserContent(text=message))
         if message is not None and (message.role != "user" or message.partial):
@@ -51,6 +78,8 @@ class Runner:
         cancelled = asyncio.Event()
         queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
         task = asyncio.create_task(self._run(session_id, message, user_id, cancelled, queue))
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
         try:
             while (event := await queue.get()) is not None:
                 yield event.model_copy(deep=True)
@@ -108,6 +137,8 @@ class Runner:
                         return
                 key = (user_id, session_id)
                 self._active[key] = cancelled
+                if self._closed:
+                    cancelled.set()
                 try:
                     await service.set_round_status(
                         session_id, "running", user_id=user_id, round_id=round_id,
@@ -135,6 +166,7 @@ class Runner:
 
                         async with aclosing(self._loop.stream(
                             history, cancelled=cancelled, publish=publish,
+                            mcp=self.mcp, session_key=key,
                         )) as events:
                             async for event in events:
                                 queue.put_nowait(event)

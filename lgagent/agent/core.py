@@ -7,13 +7,15 @@ from typing import Any
 
 from langchain_core.utils.function_calling import convert_to_openai_tool
 
+from ..mcp import MCP_TOOL_SCHEMAS, MCPTools
+
 
 class Agent:
     def __init__(
         self,
         name: str,
         instruction: str = "",
-        tools: Iterable[Callable[..., Any]] = (),
+        tools: Iterable[Callable[..., Any] | MCPTools] = (),
         *,
         description: str = "",
     ) -> None:
@@ -23,8 +25,14 @@ class Agent:
         self.description = description
         self.instruction = instruction
         registered_tools: dict[str, Callable[..., Any]] = {}
+        mcp_tools: dict[str, MCPTools] = {}
         self._tool_schemas: list[dict[str, Any]] = []
         for tool in tools:
+            if isinstance(tool, MCPTools):
+                if tool.name in mcp_tools:
+                    raise ValueError(f"Duplicate MCP server name {tool.name!r}")
+                mcp_tools[tool.name] = tool.model_copy(deep=True)
+                continue
             if not isfunction(tool) or iscoroutinefunction(tool) or isasyncgenfunction(tool):
                 raise TypeError("Tools must be synchronous Python functions")
             if any(
@@ -42,7 +50,13 @@ class Agent:
             registered_tools[tool_name] = tool
             self._tool_schemas.append(schema)
 
+        if mcp_tools:
+            for schema in MCP_TOOL_SCHEMAS:
+                if schema["function"]["name"] in registered_tools:
+                    raise ValueError(f"Reserved MCP tool name {schema['function']['name']!r}")
+            self._tool_schemas.extend(deepcopy(MCP_TOOL_SCHEMAS))
         self.tools: Mapping[str, Callable[..., Any]] = MappingProxyType(registered_tools)
+        self.mcp_tools: Mapping[str, MCPTools] = MappingProxyType(mcp_tools)
 
     @property
     def tool_schemas(self) -> list[dict[str, Any]]:

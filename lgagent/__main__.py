@@ -37,7 +37,11 @@ def main() -> None:
         ),
         config,
     )
-    asyncio.run(_chat(runner, args.user_id))
+    with asyncio.Runner() as runtime:
+        try:
+            runtime.run(_chat(runner, args.user_id))
+        finally:
+            runtime.run(runner.aclose())
 
 
 async def _chat(runner: Runner, user_id: str | None) -> None:

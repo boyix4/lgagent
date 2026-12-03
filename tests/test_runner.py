@@ -160,14 +160,12 @@ class RunnerTests(IsolatedAsyncioTestCase):
             self.assertEqual(system["role"], "system")
             prompt = system["content"]
             self.assertTrue(prompt.startswith(
-                "Your name is calculator.\n"
+                "## identity\nYour name is calculator.\n"
                 "Your role is: Perform arithmetic using the registered tools.\n\n",
             ))
-            self.assertLess(prompt.index("Use the registered functions"),
-                            prompt.index("execution_outcome_unknown"))
-            self.assertLess(prompt.index("execution_outcome_unknown"),
-                            prompt.index("Respond to the user with a JSON object."))
-            self.assertTrue(prompt.endswith("\n\n" + agent.instruction))
+            self.assertLess(prompt.index("## tool_usage\n"), prompt.index("## recovery\n"))
+            self.assertLess(prompt.index("## recovery\n"), prompt.index("## json_output\n"))
+            self.assertTrue(prompt.endswith("\n\n## instruction\n" + agent.instruction))
             self.assertTrue(prompt.removesuffix(agent.instruction).isascii())
 
     async def test_followup_rebuilds_system_prompt_without_accumulating_it(self):
@@ -185,14 +183,17 @@ class RunnerTests(IsolatedAsyncioTestCase):
             await completed(analyst.run("followup", "Follow up"))
 
         first, second = [call.kwargs["messages"] for call in completion.call_args_list]
-        self.assertTrue(first[0]["content"].startswith("Your name is assistant.\n\n"))
+        self.assertTrue(first[0]["content"].startswith("## identity\nYour name is assistant.\n\n"))
         self.assertEqual(first[0]["content"], first[0]["content"].strip())
-        self.assertTrue(second[0]["content"].startswith("Your name is analyst.\n"))
+        self.assertNotIn("## instruction\n", first[0]["content"])
+        self.assertTrue(second[0]["content"].startswith("## identity\nYour name is analyst.\n"))
         self.assertIn("Your role is: Analyze the available data.", second[0]["content"])
-        self.assertTrue(second[0]["content"].endswith("\n\nExplain your conclusions."))
+        self.assertTrue(second[0]["content"].endswith("\n\n## instruction\nExplain your conclusions."))
         for messages in (first, second):
             self.assertEqual(sum(message["role"] == "system" for message in messages), 1)
             self.assertNotIn("Respond to the user with a JSON object.", messages[0]["content"])
+            self.assertNotIn("## json_output\n", messages[0]["content"])
+            self.assertNotIn("## mcp_tools\n", messages[0]["content"])
         self.assertEqual(second[1:], [
             {"role": "user", "content": "First question"},
             {"role": "assistant", "content": "First answer"},

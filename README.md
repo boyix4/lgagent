@@ -1,6 +1,6 @@
 # LGAgent
 
-LGAgent 使用 LangGraph 执行多轮对话和本地函数调用，并通过 LiteLLM 接入不同厂商的模型。
+LGAgent 使用 LangGraph 执行多轮对话、本地函数和 MCP 工具调用，并通过 LiteLLM 接入不同厂商的模型。MCP 工具按需发现，详细定义随对话历史传递。
 
 ## 本地运行
 
@@ -42,10 +42,63 @@ extra_body = { thinking = { type = "disabled" } }
 | 层 | 入口 | 职责 |
 | --- | --- | --- |
 | Runner | `lgagent/runner/` | 接收 Agent、配置和用户消息。异步交付事件，按 `user_id` 和 `session_id` 保存完整事件及中断前交付的内容。 |
-| Agent | `lgagent/agent/` | 保存 name、description、instruction 和注册的同步 Python 函数。根据函数签名、类型注解和文档字符串生成工具定义。工具接受关键字参数并返回可序列化为 JSON 的值。 |
+| Agent | `lgagent/agent/` | 保存 name、description、instruction、本地同步 Python 函数和 MCP Server 配置。本地工具根据函数签名、类型注解和文档字符串生成定义，接受关键字参数并返回可序列化为 JSON 的值。 |
 | Loop | `lgagent/loop/` | LangGraph 根据会话事件调用模型和执行新生成的工具请求。模型节点聚合增量，工具节点逐条返回结果。 |
 
-公共事件、配置与会话服务位于 `lgagent/utils/`。
+公共事件、配置与会话服务位于 `lgagent/utils/`。MCP 配置与运行时位于 `lgagent/mcp.py`。
+
+## MCP 工具与渐进式发现
+
+安装可选依赖后，将一个或多个 `MCPTools` 与本地函数一起传入 `Agent.tools`：
+
+```powershell
+python -m pip install -e ".[mcp]"
+```
+
+```python
+from lgagent import Agent, MCPTools, Runner, RunnerConfig
+
+agent = Agent(
+    name="assistant",
+    tools=[MCPTools(
+        name="docs",
+        description="搜索和读取团队文档。",
+        transport="streamable_http",
+        url="https://docs-mcp.example.com/mcp",
+        discovery_limit=20,
+    )],
+)
+
+async def main():
+    async with Runner(agent, config=RunnerConfig.from_file()) as runner:
+        async for event in runner.run("demo", "查询项目文档", user_id="alice"):
+            print(event.model_dump_json())
+```
+
+`MCPTools` 构造时只校验配置。HTTP 使用 `url` 和可选 `headers`；本地 stdio 使用 `command`、`args` 和可选 `env`、`cwd`。这些连接配置仅供运行时使用。`name` 在 Agent 内唯一，`description` 用作初始能力简介。`timeout_seconds` 默认 30 秒，`catalog_ttl_seconds` 默认 300 秒，`discovery_limit` 默认 20。
+
+模型 API 始终接收本地函数及两个固定 MCP 入口：
+
+- `discover_mcp_tools(server, query="", limit=20, offset=0)`：按名称、描述匹配工具，返回完整参数 Schema；空查询按名称浏览。`offset` 为从 0 开始的结果位置，实际每页数量受该 Server 的 `discovery_limit` 限制。
+- `call_mcp_tool(server, tool, arguments)`：使用 Server 原始工具名执行已发现的工具，并在运行时校验参数。
+
+发现结果包含 `has_more` 和 `next_offset`。需要更多工具时，保持 `server`、`query` 不变，将返回的 `next_offset` 作为下一次请求的 `offset`；例如前两页分别传入 `offset=0` 和 `offset=20`。到达末页、没有匹配结果或 offset 超出结果范围时，返回 `has_more=false`、`next_offset=null`。工具描述会引导模型按需续取；更换查询或目录发生变化时应从 `offset=0` 重新开始。分页复用目录缓存，适用于翻页期间目录保持稳定的情况。
+
+内置 system prompt 只包含配置中的 Server 名称、简介和使用规则。**工具详情保存为发现工具的结果，随对话历史发送给模型。** 每次请求重新组装 prompt，配置和模板不变时内容相同；发现和执行不会改变 API `tools` 列表。
+
+Runner 持有 `MCPManager`。工具目录按 Server 配置缓存，首次使用时通过 `tools/list` 完整分页获取；过期或收到目录变化通知后刷新。连接和已发现定义按 `(user_id, session_id)` 隔离，跨该会话的多个 `run` 复用。发现结果保存成功后才标记为已发现；定义变化时要求重新发现，防止使用过期参数执行。新建 Runner 后需要重新发现；历史压缩应保留有效工具定义。
+
+使用 `async with Runner(...)` 或 `await runner.aclose()` 统一关闭资源：先停止并等待在途运行，再关闭 MCP 连接和 Runner 创建的内存会话服务。显式注入的会话服务由调用方关闭。
+
+MCP 工具结果保留 `content`、`structuredContent`、`isError` 等 JSON 字段。首版支持文本及结构化结果；图片、音频和嵌入二进制资源保留元数据并标记 `unsupported`，不会把 base64 数据传给文本模型。远端调用发出后超时或断连使用现有 `execution_outcome_unknown` 恢复规则，不自动重放业务调用。用户取消只影响本次运行，已启动调用等待返回或超时，连接继续保留。
+
+本地完整示例会自动启动时间戳 MCP Server，并连续执行两轮对话：
+
+```powershell
+python example/mcp_agent.py
+```
+
+`tests/test_mcp.py` 覆盖固定 prompt/tools、跨轮发现复用、目录分页和刷新、参数校验、多 Server 路由、会话隔离，以及真实 SDK 的 stdio 和本地 ASGI Streamable HTTP 调用，无需模型 API key。
 
 ## 事件规范
 
@@ -113,7 +166,7 @@ asyncio.run(main())
 
 `name` 是必填的 Agent 标识，会去除首尾空白且不能为空；`description` 简述职责与适用任务，默认为空。它们为后续多 Agent 注册和任务选择提供身份信息，当前尚未实现多 Agent 调度。直接传入 `Runner.run()` 的用户事件，其 `author` 必须与 Runner 的 `agent.name` 一致；传入字符串时由 Runner 自动填写。
 
-内置英文 Prompt 与组装函数位于 `lgagent/utils/prompt.py`。每次请求模型时，`assemble_prompt()` 按身份、工具使用、异常恢复、JSON 输出的顺序组装内置块，再追加用户的 `instruction`。身份块始终包含 Agent 名称，未启用的 JSON 块自动跳过，块间以空行分隔。系统消息不写入会话历史。
+内置英文 Prompt 与组装函数位于 `lgagent/utils/prompt.py`。每次请求模型时，`assemble_prompt()` 按身份、工具使用、MCP 能力目录、异常恢复、JSON 输出的顺序组装内置块，最后添加用户的 `instruction` 块。每个启用块使用 `## {key}` 作为标题，例如 `## identity`、`## mcp_tools` 和 `## instruction`。身份块始终包含 Agent 名称，未配置 MCP、未启用 JSON 或 instruction 为空时跳过对应块，块间以空行分隔。系统消息不写入会话历史。
 
 新增内置规则时，在该模块定义英文文案，再向 `blocks` 元组添加一项 `(唯一名称, 文案)`，位置决定组装顺序。条件块在未启用时提供空字符串，动态内容可先生成文本再放入列表。用户自定义的详细要求统一放在 `instruction` 中。
 

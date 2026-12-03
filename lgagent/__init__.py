@@ -1,4 +1,5 @@
 from .agent import Agent
+from .mcp import MCPTools
 from .runner import Runner
 from .utils import (
     AgentEvent,
@@ -21,6 +22,7 @@ __all__ = [
     "InMemorySessionService",
     "LoopConfig",
     "ModelConfig",
+    "MCPTools",
     "Runner",
     "RunnerConfig",
     "ToolCall",

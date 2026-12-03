@@ -11,6 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from ..agent import Agent
+from ..mcp import MCPManager, SessionKey
 from ..utils.config import RunnerConfig
 from ..utils.events import (
     AgentEvent, AssistantContent, ToolCall, ToolContent, UserContent, pending_tool_calls,
@@ -25,6 +26,8 @@ class LoopState(TypedDict):
 class LoopContext(TypedDict):
     cancelled: asyncio.Event
     publish: Callable[[AgentEvent], Awaitable[AgentEvent]]
+    mcp: MCPManager
+    session_key: SessionKey
 
 
 def _after_llm(state: LoopState) -> Literal["tool", "__end__"]:
@@ -102,11 +105,13 @@ class AgentLoop:
         *,
         cancelled: asyncio.Event,
         publish: Callable[[AgentEvent], Awaitable[AgentEvent]],
+        mcp: MCPManager,
+        session_key: SessionKey,
     ) -> AsyncIterator[AgentEvent]:
         async with aclosing(self._graph.astream(
             {"events": events},
             {"recursion_limit": self._config.loop.recursion_limit},
-            context=LoopContext(cancelled=cancelled, publish=publish),
+            context=LoopContext(cancelled=cancelled, publish=publish, mcp=mcp, session_key=session_key),
             stream_mode="custom",
         )) as stream:
             async for event in stream:
@@ -142,6 +147,7 @@ class AgentLoop:
             name=self._agent.name,
             description=self._agent.description,
             json_mode=config.json_mode,
+            mcp_catalog=self._agent.mcp_tools.values(),
         )
         request_options: dict[str, Any] = deepcopy(config.completion_options)
         if config.json_mode:
@@ -224,17 +230,29 @@ class AgentLoop:
                 try:
                     if not isinstance(call.arguments, dict):
                         raise ValueError("Tool arguments must be a JSON object")
-                    tool = self._agent.tools.get(call.name)
-                    if tool is None:
-                        raise ValueError(f"Unknown tool {call.name!r}")
-                    value = await asyncio.to_thread(tool, **deepcopy(call.arguments))
+                    if self._agent.mcp_tools and call.name in ("discover_mcp_tools", "call_mcp_tool"):
+                        value = await runtime.context["mcp"].execute(
+                            runtime.context["session_key"], call.name, deepcopy(call.arguments),
+                        )
+                    else:
+                        tool = self._agent.tools.get(call.name)
+                        if tool is None:
+                            raise ValueError(f"Unknown tool {call.name!r}")
+                        value = await asyncio.to_thread(tool, **deepcopy(call.arguments))
                     result = json.loads(json.dumps(value, ensure_ascii=False, allow_nan=False))
                 except Exception as error:
+                    while isinstance(error, ExceptionGroup) and len(error.exceptions) == 1:
+                        error = error.exceptions[0]
                     result = {"error": f"{type(error).__name__}: {error}"}
             event = await publish(AgentEvent(
                 author=self._agent.name, role="tool",
                 content=ToolContent(**call.model_dump(), result=result),
             ))
+            if (
+                self._agent.mcp_tools and call.name == "discover_mcp_tools"
+                and isinstance(result, dict) and "tools" in result
+            ):
+                runtime.context["mcp"].remember(runtime.context["session_key"], result)
             events.append(event)
             runtime.stream_writer(event)
         return {"events": events}

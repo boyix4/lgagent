@@ -27,9 +27,9 @@ async def main() -> None:
         "DATABASE_URL", "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres",
     ))
     try:
-        runner = Runner(agent, config=RunnerConfig.from_file(), session_service=service)
-        async for event in runner.run("timestamp-demo", "现在的 Unix 时间戳是多少？"):
-            print(event.model_dump_json(exclude_defaults=True), flush=True)
+        async with Runner(agent, config=RunnerConfig.from_file(), session_service=service) as runner:
+            async for event in runner.run("timestamp-demo", "现在的 Unix 时间戳是多少？"):
+                print(event.model_dump_json(exclude_defaults=True), flush=True)
     finally:
         await service.aclose()
 
