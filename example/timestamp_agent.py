@@ -15,6 +15,8 @@ def get_current_timestamp() -> float:
 
 async def main() -> None:
     agent = Agent(
+        name="timestamp_agent",
+        description="Provide the current Unix timestamp in seconds.",
         instruction=(
             "用用户使用的语言回答。需要当前时间或时间戳时，"
             "调用 get_current_timestamp 工具，并说明这是 Unix 秒级时间戳。"

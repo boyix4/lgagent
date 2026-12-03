@@ -8,14 +8,26 @@ from lgagent.utils.session import BaseSessionService, InMemorySessionService
 class SessionServiceContract:
     """Run these same assertions with either backend's self.service fixture."""
 
+    async def test_event_authors_are_preserved_in_a_shared_session(self):
+        events = [
+            AgentEvent(author="planner", role="user", content=UserContent(text="Plan the task")),
+            AgentEvent(author="planner", role="assistant", content=AssistantContent(text="Plan")),
+            AgentEvent(author="worker", role="assistant", content=AssistantContent(text="Result")),
+        ]
+        await self.service.append_events("team", events[:2])
+        await self.service.append_events("team", events[2:])
+        saved = await self.service.get_events("team")
+        self.assertEqual(saved, events)
+        self.assertEqual([event.author for event in saved], ["planner", "planner", "worker"])
+
     async def test_order_round_ids_and_independent_copies(self):
         call = ToolCall(tool_call_id="call", name="lookup", arguments={"items": [1]})
         events = [
-            AgentEvent(role="user", content=UserContent(text="查找"), round_id="round-1"),
-            AgentEvent(role="assistant", content=AssistantContent(
+            AgentEvent(author="assistant", role="user", content=UserContent(text="查找"), round_id="round-1"),
+            AgentEvent(author="assistant", role="assistant", content=AssistantContent(
                 text="查询中", think="计划", tool_call=(call,),
             ), round_id="round-1"),
-            AgentEvent(role="tool", content=ToolContent(
+            AgentEvent(author="assistant", role="tool", content=ToolContent(
                 **call.model_dump(), result={"items": [2]},
             ), round_id="round-1"),
         ]
@@ -33,7 +45,7 @@ class SessionServiceContract:
         identities = [(None, "shared"), ("alice", "shared"), ("Alice", "shared"),
                       (" alice ", "shared"), ("alice", " shared "), ("None", "shared")]
         for number, (user_id, session_id) in enumerate(identities):
-            event = AgentEvent(role="user", content=UserContent(text=str(number)))
+            event = AgentEvent(author="assistant", role="user", content=UserContent(text=str(number)))
             await self.service.append_events(session_id, [event], user_id=user_id)
             await self.service.set_round_status(
                 session_id, "failed" if number % 2 else "completed", user_id=user_id,
@@ -64,7 +76,7 @@ class SessionServiceContract:
         async with self.service.locked("states"):
             await self.service.set_round_status("states", "running", round_id="round-1")
             self.assertEqual(await self.service.get_round_status("states"), "running")
-            event = AgentEvent(role="user", content=UserContent(text="child"), round_id="round-1")
+            event = AgentEvent(author="assistant", role="user", content=UserContent(text="child"), round_id="round-1")
             await asyncio.wait_for(asyncio.create_task(
                 self.service.append_events("states", [event]),
             ), timeout=3)
@@ -76,11 +88,11 @@ class SessionServiceContract:
             self.assertEqual(await self.service.get_round_status("states"), status)
 
     async def test_failed_batch_does_not_append_a_prefix(self):
-        original = AgentEvent(role="user", content=UserContent(text="original"))
+        original = AgentEvent(author="assistant", role="user", content=UserContent(text="original"))
         await self.service.append_events("atomic", [original])
 
         def broken_batch():
-            yield AgentEvent(role="user", content=UserContent(text="unsaved"))
+            yield AgentEvent(author="assistant", role="user", content=UserContent(text="unsaved"))
             raise ValueError("batch failed")
 
         with self.assertRaisesRegex(ValueError, "batch failed"):

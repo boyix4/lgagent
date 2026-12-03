@@ -46,6 +46,7 @@ class SessionEventRow(Base):
 
     session_pk: Mapped[int] = mapped_column(ForeignKey("sessions.id"), primary_key=True)
     seq: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    author: Mapped[str] = mapped_column(Text)
     round_id: Mapped[str | None] = mapped_column(String(32))
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
@@ -218,7 +219,7 @@ class PostgresSessionService(BaseSessionService):
             ), 0)).where(SessionEventRow.session_pk == session_pk))).scalar_one()
             await connection.execute(insert(SessionEventRow), [
                 {"session_pk": session_pk, "seq": last_seq + index,
-                 "round_id": payload["round_id"], "payload": payload}
+                 "author": payload["author"], "round_id": payload["round_id"], "payload": payload}
                 for index, payload in enumerate(payloads, start=1)
             ])
             await connection.execute(update(SessionRow).where(SessionRow.id == session_pk).values(

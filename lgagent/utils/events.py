@@ -1,6 +1,8 @@
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, JsonValue, ValidationInfo, field_validator
+from pydantic import (
+    BaseModel, ConfigDict, JsonValue, StringConstraints, ValidationInfo, field_validator,
+)
 
 
 class EventModel(BaseModel):
@@ -54,6 +56,8 @@ RoundStatus = Literal["running", "completed", "cancelled", "failed"]
 
 
 class AgentEvent(EventModel):
+    # The agent receiving a user input or producing an assistant/tool output.
+    author: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     role: Literal["user", "tool", "assistant"]
     content: UserContent | ToolContent | AssistantContent
     partial: bool = False
@@ -75,14 +79,15 @@ class AgentEvent(EventModel):
 
 
 def pending_tool_calls(events: list[AgentEvent]) -> tuple[ToolCall, ...]:
-    results: set[str] = set()
+    results: set[tuple[str, str]] = set()
     for event in reversed(events):
         if event.partial:
             continue
         if isinstance(event.content, ToolContent):
-            results.add(event.content.tool_call_id)
+            results.add((event.author, event.content.tool_call_id))
         elif isinstance(event.content, AssistantContent):
-            return tuple(call for call in event.content.tool_call if call.tool_call_id not in results)
+            return tuple(call for call in event.content.tool_call
+                         if (event.author, call.tool_call_id) not in results)
         else:
             break
     return ()

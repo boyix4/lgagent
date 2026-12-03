@@ -15,6 +15,7 @@ from ..utils.config import RunnerConfig
 from ..utils.events import (
     AgentEvent, AssistantContent, ToolCall, ToolContent, UserContent, pending_tool_calls,
 )
+from ..utils.prompt import assemble_prompt
 
 
 class LoopState(TypedDict):
@@ -24,16 +25,6 @@ class LoopState(TypedDict):
 class LoopContext(TypedDict):
     cancelled: asyncio.Event
     publish: Callable[[AgentEvent], Awaitable[AgentEvent]]
-
-
-TOOL_INSTRUCTION = "Use the registered functions when needed through the API's tool calls."
-RECOVERY_INSTRUCTION = (
-    "A tool result marked execution_outcome_unknown means the tool may already have executed, "
-    "but its result was not saved. Preserve known results. Explain which outcomes are unknown "
-    "and ask the user whether to execute those tools again; do not repeat them on your own. "
-    "Use the user's ordinary messages to decide whether to make a new tool call or continue "
-    "with another topic."
-)
 
 
 def _after_llm(state: LoopState) -> Literal["tool", "__end__"]:
@@ -133,7 +124,7 @@ class AgentLoop:
             if cancelled.is_set():
                 return {"events": []}
             event = await runtime.context["publish"](
-                AgentEvent(role="assistant", content=model.result()),
+                AgentEvent(author=self._agent.name, role="assistant", content=model.result()),
             )
             runtime.stream_writer(event)
             return {"events": [event]}
@@ -146,14 +137,17 @@ class AgentLoop:
         self, history: list[AgentEvent], runtime: Runtime[LoopContext],
     ) -> AssistantContent:
         config = self._config.llm
-        instruction = f"{TOOL_INSTRUCTION}\n{RECOVERY_INSTRUCTION}"
+        system_prompt = assemble_prompt(
+            instruction=self._agent.instruction,
+            name=self._agent.name,
+            description=self._agent.description,
+            json_mode=config.json_mode,
+        )
         request_options: dict[str, Any] = deepcopy(config.completion_options)
         if config.json_mode:
-            instruction += " Respond to the user with a JSON object."
             request_options["response_format"] = {"type": "json_object"}
-        instruction = f"{instruction}\n\n{self._agent.instruction}".strip()
         messages = [
-            {"role": "system", "content": instruction},
+            {"role": "system", "content": system_prompt},
             *(_as_message(event) for event in history),
         ]
         tools = self._agent.tool_schemas
@@ -196,7 +190,8 @@ class AgentLoop:
                 if fragment.text or fragment.think or fragment.tool_call:
                     content = content.append_delta(fragment)
                     runtime.stream_writer(await publish(
-                        AgentEvent(role="assistant", content=fragment, partial=True),
+                        AgentEvent(author=self._agent.name, role="assistant", content=fragment,
+                                   partial=True),
                     ))
                 if choice.finish_reason:
                     if choice.finish_reason not in ("stop", "tool_calls"):
@@ -237,7 +232,7 @@ class AgentLoop:
                 except Exception as error:
                     result = {"error": f"{type(error).__name__}: {error}"}
             event = await publish(AgentEvent(
-                role="tool",
+                author=self._agent.name, role="tool",
                 content=ToolContent(**call.model_dump(), result=result),
             ))
             events.append(event)

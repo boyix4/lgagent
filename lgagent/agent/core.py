@@ -11,9 +11,16 @@ from langchain_core.utils.function_calling import convert_to_openai_tool
 class Agent:
     def __init__(
         self,
+        name: str,
         instruction: str = "",
         tools: Iterable[Callable[..., Any]] = (),
+        *,
+        description: str = "",
     ) -> None:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError("Agent name must be a non-empty string")
+        self.name = name.strip()
+        self.description = description
         self.instruction = instruction
         registered_tools: dict[str, Callable[..., Any]] = {}
         self._tool_schemas: list[dict[str, Any]] = []
@@ -27,12 +34,12 @@ class Agent:
                 raise TypeError(f"Tool {tool.__name__!r} must accept keyword arguments")
 
             schema = convert_to_openai_tool(tool)
-            name = schema["function"]["name"]
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", name):
-                raise ValueError(f"Invalid tool name {name!r}")
-            if name in registered_tools:
-                raise ValueError(f"Duplicate tool name {name!r}")
-            registered_tools[name] = tool
+            tool_name = schema["function"]["name"]
+            if not re.fullmatch(r"[a-zA-Z0-9_-]{1,128}", tool_name):
+                raise ValueError(f"Invalid tool name {tool_name!r}")
+            if tool_name in registered_tools:
+                raise ValueError(f"Duplicate tool name {tool_name!r}")
+            registered_tools[tool_name] = tool
             self._tool_schemas.append(schema)
 
         self.tools: Mapping[str, Callable[..., Any]] = MappingProxyType(registered_tools)

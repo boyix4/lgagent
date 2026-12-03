@@ -42,14 +42,14 @@ extra_body = { thinking = { type = "disabled" } }
 | 层 | 入口 | 职责 |
 | --- | --- | --- |
 | Runner | `lgagent/runner/` | 接收 Agent、配置和用户消息。异步交付事件，按 `user_id` 和 `session_id` 保存完整事件及中断前交付的内容。 |
-| Agent | `lgagent/agent/` | 保存 instruction 和注册的同步 Python 函数。根据函数签名、类型注解和文档字符串生成工具定义。工具接受关键字参数并返回可序列化为 JSON 的值。 |
+| Agent | `lgagent/agent/` | 保存 name、description、instruction 和注册的同步 Python 函数。根据函数签名、类型注解和文档字符串生成工具定义。工具接受关键字参数并返回可序列化为 JSON 的值。 |
 | Loop | `lgagent/loop/` | LangGraph 根据会话事件调用模型和执行新生成的工具请求。模型节点聚合增量，工具节点逐条返回结果。 |
 
 公共事件、配置与会话服务位于 `lgagent/utils/`。
 
 ## 事件规范
 
-`AgentEvent` 包含 `role` 和 `content`，两者必须匹配。可以用 `model_dump_json()` 序列化事件，或用 `AgentEvent.model_validate_json()` 读回。
+`AgentEvent` 包含必填的 `author`、`role` 和 `content`，其中 `role` 和 `content` 必须匹配。`author` 记录关联 Agent 的 `name`：用户事件记录接收它的 Agent，助手和工具事件记录执行者；工具函数名保留在 `content.name`。可以用 `model_dump_json()` 序列化事件，或用 `AgentEvent.model_validate_json()` 读回。
 
 | `role` | `content` 类型 | 字段 |
 | --- | --- | --- |
@@ -57,7 +57,7 @@ extra_body = { thinking = { type = "disabled" } }
 | `tool` | `ToolContent` | `tool_call_id`、`name`、`arguments`、`result` |
 | `assistant` | `AssistantContent` | `text` 保存模型返回的原始文本，`think` 保存推理内容，`tool_call` 保存工具调用。同一条事件可以同时包含三者。 |
 
-同一条 `tool_call` 事件可以包含多个函数调用。每个工具结果使用对应的 `tool_call_id`。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。默认内存会话随进程退出而丢失。
+同一条 `tool_call` 事件可以包含多个函数调用。每个工具结果使用对应的 `tool_call_id`，配对时同时检查事件的 `author`。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。默认内存会话随进程退出而丢失。
 
 助手增量带有 `partial=True`，按流中的顺序交付。增量中的工具调用有 `index`，用于拼接同一次模型响应中交错到达的调用片段。完整助手事件和工具结果在保存后以 `partial=False` 交付，工具请求保存成功后才执行。取消或断流时，会话用一条 `partial=True` 的助手事件保存当前响应全部交付的内容，并记录 `round_id` 和 `status`。同一次执行产生的用户输入、助手增量、完整助手消息和工具结果使用相同 `round_id`，显式重试会生成新的标识且不重复保存原用户输入。后续模型请求按助手角色回放中断事件中的文本。
 
@@ -73,7 +73,7 @@ python example/timestamp_agent.py
 样例使用匿名会话 `timestamp-demo`，重复运行会读取并追加同一会话的历史，退出时关闭连接池。在默认数据库中执行以下 SQL 可查看它保存的事件：
 
 ```sql
-SELECT e.seq, e.round_id, e.payload, e.created_at
+SELECT e.seq, e.author, e.round_id, e.payload, e.created_at
 FROM public.session_events AS e
 JOIN public.sessions AS s ON s.id = e.session_pk
 WHERE s.user_id IS NULL AND s.session_id = 'timestamp-demo'
@@ -94,7 +94,12 @@ def multiply(a: int, b: int) -> int:
 
 
 async def main():
-    agent = Agent(instruction="用中文回答，乘法请使用工具。", tools=[multiply])
+    agent = Agent(
+        name="calculator",
+        description="Perform arithmetic using the registered tools.",
+        instruction="用中文回答，乘法请使用工具。",
+        tools=[multiply],
+    )
     runner = Runner(agent, config=RunnerConfig.from_file())
 
     async for event in runner.run("demo", "帮我计算 7 乘以 6", user_id="alice"):
@@ -105,6 +110,12 @@ async def main():
 
 asyncio.run(main())
 ```
+
+`name` 是必填的 Agent 标识，会去除首尾空白且不能为空；`description` 简述职责与适用任务，默认为空。它们为后续多 Agent 注册和任务选择提供身份信息，当前尚未实现多 Agent 调度。直接传入 `Runner.run()` 的用户事件，其 `author` 必须与 Runner 的 `agent.name` 一致；传入字符串时由 Runner 自动填写。
+
+内置英文 Prompt 与组装函数位于 `lgagent/utils/prompt.py`。每次请求模型时，`assemble_prompt()` 按身份、工具使用、异常恢复、JSON 输出的顺序组装内置块，再追加用户的 `instruction`。身份块始终包含 Agent 名称，未启用的 JSON 块自动跳过，块间以空行分隔。系统消息不写入会话历史。
+
+新增内置规则时，在该模块定义英文文案，再向 `blocks` 元组添加一项 `(唯一名称, 文案)`，位置决定组装顺序。条件块在未启用时提供空字符串，动态内容可先生成文本再放入列表。用户自定义的详细要求统一放在 `instruction` 中。
 
 界面的停止按钮或其他 asyncio 任务可调用 `runner.cancel("demo", user_id="alice")` 请求停止该会话的当前运行。请求停止后继续消费事件，缓冲中的内容仍会返回。已启动的同步工具等待返回并保存真实结果，尚未启动的调用保存取消结果。事件流正常结束时，中断内容和轮次状态已保存；存储失败会抛出异常。可通过 `await runner.session_service.get_round_status("demo", user_id="alice")` 查询状态。模型失败时，事件流先交付剩余片段，再保存中断内容并抛出异常。
 
@@ -121,7 +132,7 @@ service = InMemorySessionService()
 async with service.locked("demo", user_id="alice"):
     await service.set_round_status("demo", "running", user_id="alice", round_id="a" * 32)
     await service.append_events("demo", [
-        AgentEvent(role="user", content=UserContent(text="你好"), round_id="a" * 32),
+        AgentEvent(author="assistant", role="user", content=UserContent(text="你好"), round_id="a" * 32),
     ], user_id="alice")
     history = await service.get_events("demo", user_id="alice")
 await service.aclose()
@@ -133,7 +144,7 @@ PostgreSQL 使用可选依赖：
 python -m pip install -e ".[postgres]"
 ```
 
-部署时由**一个初始化进程**创建表，再启动 worker。首版使用两张表，无旧数据库迁移；worker 不自动运行 DDL。初始化示例：
+部署时由**一个初始化进程**创建表，再启动 worker。首版使用两张表，无旧数据库迁移；worker 不自动运行 DDL。`session_events.author` 是非空的 `TEXT` 列，保存事件关联的 Agent 名称，JSON `payload` 中也包含 `author` 字段。同一会话内不同 Agent 的事件仍统一按 `seq` 排序。`initialize()` 只创建缺失的表，不更新已有表结构。初始化示例：
 
 ```python
 import asyncio

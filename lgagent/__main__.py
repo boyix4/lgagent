@@ -29,7 +29,12 @@ def main() -> None:
         parser.error(str(error))
 
     runner = Runner(
-        Agent(instruction="用用户使用的语言回复，需要计算两个整数之和时请调用工具。", tools=[add_numbers]),
+        Agent(
+            name="assistant",
+            description="Answer questions and add two integers using the arithmetic tool.",
+            instruction="用用户使用的语言回复，需要计算两个整数之和时请调用工具。",
+            tools=[add_numbers],
+        ),
         config,
     )
     asyncio.run(_chat(runner, args.user_id))

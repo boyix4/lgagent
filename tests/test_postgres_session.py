@@ -41,6 +41,7 @@ class PostgresSchemaTests(TestCase):
         self.assertIn("TIMESTAMP WITH TIME ZONE", session)
         self.assertIn("PRIMARY KEY (session_pk, seq)", events)
         self.assertIn("FOREIGN KEY(session_pk) REFERENCES sessions (id)", events)
+        self.assertIn("author TEXT NOT NULL", events)
         self.assertIn("JSONB", events)
         self.assertIn("WHERE user_id IS NOT NULL", indexes)
         self.assertIn("WHERE user_id IS NULL", indexes)
@@ -158,11 +159,11 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
     async def test_round_trip_reopen_and_timestamps(self):
         call = ToolCall(tool_call_id="call", name="lookup", arguments={"name": "中文"})
         events = [
-            AgentEvent(role="user", content=UserContent(text="查找"), round_id="round-1"),
-            AgentEvent(role="assistant", content=AssistantContent(
+            AgentEvent(author="assistant", role="user", content=UserContent(text="查找"), round_id="round-1"),
+            AgentEvent(author="assistant", role="assistant", content=AssistantContent(
                 text="查询中", think="思考", tool_call=(call,),
             ), round_id="round-1"),
-            AgentEvent(role="tool", content=ToolContent(
+            AgentEvent(author="assistant", role="tool", content=ToolContent(
                 **call.model_dump(), result={"items": [1, None, True]},
             ), round_id="round-1"),
         ]
@@ -185,6 +186,8 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
                 SessionEventRow.seq,
             ))).mappings().all()
         self.assertEqual([row["seq"] for row in rows], [1, 2, 3])
+        self.assertEqual([row["author"] for row in rows], [event.author for event in events])
+        self.assertTrue(all(row["author"] == row["payload"]["author"] for row in rows))
         self.assertTrue(all(row["created_at"].utcoffset() == timedelta(0) for row in rows))
         self.assertTrue(all(row["round_id"] == row["payload"]["round_id"] for row in rows))
         await self.service.aclose()
@@ -193,10 +196,10 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
         self.assertEqual(await self.service.get_round_status("main"), "failed")
 
     async def test_batch_database_failure_rolls_back_events_and_timestamp(self):
-        original = AgentEvent(role="user", content=UserContent(text="original"))
+        original = AgentEvent(author="assistant", role="user", content=UserContent(text="original"))
         await self.service.append_events("main", [original])
         before = await self.session_row()
-        invalid = AgentEvent(role="user", content=UserContent(text="bad"), round_id="x" * 33)
+        invalid = AgentEvent(author="assistant", role="user", content=UserContent(text="bad"), round_id="x" * 33)
         with self.assertRaises(Exception):
             await self.service.append_events("main", [original, invalid])
         self.assertEqual(await self.service.get_events("main"), [original])
@@ -207,21 +210,21 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
 
     async def test_running_recovery_only_uses_current_round(self):
         cases = [
-            ("final", [AgentEvent(role="assistant", content=AssistantContent(text="done"),
+            ("final", [AgentEvent(author="assistant", role="assistant", content=AssistantContent(text="done"),
                                   round_id="current")], "completed"),
-            ("cancelled", [AgentEvent(role="assistant", content=AssistantContent(text="part"),
+            ("cancelled", [AgentEvent(author="assistant", role="assistant", content=AssistantContent(text="part"),
                                       round_id="current", partial=True, status="cancelled")], "cancelled"),
-            ("failed", [AgentEvent(role="assistant", content=AssistantContent(text="part"),
+            ("failed", [AgentEvent(author="assistant", role="assistant", content=AssistantContent(text="part"),
                                    round_id="current", partial=True, status="failed")], "failed"),
             ("empty", [], "failed"),
-            ("previous_final", [AgentEvent(role="assistant", content=AssistantContent(text="old"),
+            ("previous_final", [AgentEvent(author="assistant", role="assistant", content=AssistantContent(text="old"),
                                            round_id="previous")], "failed"),
-            ("user", [AgentEvent(role="user", content=UserContent(text="question"),
+            ("user", [AgentEvent(author="assistant", role="user", content=UserContent(text="question"),
                                  round_id="current")], "failed"),
-            ("request", [AgentEvent(role="assistant", content=AssistantContent(tool_call=(
+            ("request", [AgentEvent(author="assistant", role="assistant", content=AssistantContent(tool_call=(
                 ToolCall(tool_call_id="call", name="lookup", arguments={}),
             )), round_id="current")], "failed"),
-            ("result", [AgentEvent(role="tool", content=ToolContent(
+            ("result", [AgentEvent(author="assistant", role="tool", content=ToolContent(
                 tool_call_id="call", name="lookup", arguments={}, result=1,
             ), round_id="current")], "failed"),
         ]
@@ -259,7 +262,7 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
                 self.assertTrue(await connection.scalar(select(func.pg_terminate_backend(pid))))
             with self.assertRaises(Exception):
                 await self.service.append_events("main", [
-                    AgentEvent(role="assistant", content=AssistantContent(text="unsaved")),
+                    AgentEvent(author="assistant", role="assistant", content=AssistantContent(text="unsaved")),
                 ])
             self.assertFalse(binding.valid)
             with self.assertRaisesRegex(RuntimeError, "no longer valid"):
@@ -286,7 +289,7 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
             pass
 
     async def test_runner_stream_cancel_failure_and_late_cancel(self):
-        runner = Runner(Agent(), RunnerConfig(llm={"model": "test/model"}), self.service)
+        runner = Runner(Agent(name="assistant"), RunnerConfig(llm={"model": "test/model"}), self.service)
 
         async def interrupted():
             yield chunk(text="partial", think="plan")
@@ -338,7 +341,7 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
             asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=5)
             return number
 
-        runner = Runner(Agent(tools=[remember]), RunnerConfig(llm={"model": "test/model"}), self.service)
+        runner = Runner(Agent(name="assistant", tools=[remember]), RunnerConfig(llm={"model": "test/model"}), self.service)
         with patch("litellm.acompletion", return_value=model_reply(calls=[
             ("a", "remember", '{"number":1}'), ("b", "remember", '{"number":2}'),
         ])) as model:
@@ -359,7 +362,7 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
     async def test_runner_terminal_write_windows_recover_after_reopen(self):
         for terminal in ("completed", "cancelled", "failed"):
             with self.subTest(terminal=terminal):
-                runner = Runner(Agent(), RunnerConfig(llm={"model": "test/model"}), self.service)
+                runner = Runner(Agent(name="assistant"), RunnerConfig(llm={"model": "test/model"}), self.service)
                 set_status = self.service.set_round_status
 
                 async def lose_terminal_status(session_id, status, **kwargs):
@@ -396,7 +399,7 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
                 async with peer.locked(terminal):
                     self.assertEqual(await peer.get_round_status(terminal), terminal)
                 if terminal == "completed":
-                    reopened = Runner(Agent(), runner.config, peer)
+                    reopened = Runner(Agent(name="assistant"), runner.config, peer)
                     with patch("litellm.acompletion") as model:
                         self.assertEqual(await completed(reopened.run(terminal)), [])
                         model.assert_not_awaited()
@@ -423,7 +426,7 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
                 raise OSError("commit acknowledgement lost")
             return result
 
-        runner = Runner(Agent(), RunnerConfig(llm={"model": "test/model"}), self.service)
+        runner = Runner(Agent(name="assistant"), RunnerConfig(llm={"model": "test/model"}), self.service)
         delivered = []
         with patch.object(AsyncConnection, "execute", mark_final_insert), patch.object(
             AsyncTransaction, "__aexit__", committed_but_ack_lost,
@@ -435,7 +438,7 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
         self.assertTrue(all(event.partial for event in delivered))
         self.assertEqual(await self.service.get_round_status("main"), "running")
         peer = self.new_service()
-        reopened = Runner(Agent(), runner.config, peer)
+        reopened = Runner(Agent(name="assistant"), runner.config, peer)
         with patch("litellm.acompletion") as model:
             self.assertEqual(await completed(reopened.run("main")), [])
             model.assert_not_awaited()

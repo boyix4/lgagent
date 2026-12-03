@@ -18,6 +18,7 @@ from lgagent import (
     UserContent,
 )
 from lgagent.__main__ import _chat, add_numbers
+from lgagent.utils.events import pending_tool_calls
 
 
 def chunk(*, text=None, calls=(), think=None, finish=None):
@@ -54,8 +55,45 @@ class RunnerTests(IsolatedAsyncioTestCase):
             "completion_options": {"extra_body": {"thinking": {"type": "disabled"}}},
         })
 
+    def test_agent_name_and_event_author_are_required_and_nonblank(self):
+        with self.assertRaises(TypeError):
+            Agent()
+        with self.assertRaises(ValidationError):
+            AgentEvent(role="user", content=UserContent(text="Hello"))
+        for name in (None, "", " \t"):
+            with self.subTest(name=name):
+                with self.assertRaises(ValueError):
+                    Agent(name=name)
+                with self.assertRaises(ValidationError):
+                    AgentEvent(author=name, role="user", content=UserContent(text="Hello"))
+        self.assertEqual(Agent(name=" analyst ").name, "analyst")
+        event = AgentEvent(author=" analyst ", role="user", content=UserContent(text="Hello"))
+        self.assertEqual(event.author, "analyst")
+
+    async def test_user_event_must_target_the_runners_agent(self):
+        runner = Runner(Agent(name="assistant"), self.config)
+        message = AgentEvent(author="other", role="user", content=UserContent(text="Hello"))
+        with patch("litellm.acompletion") as model:
+            with self.assertRaisesRegex(ValueError, "author must match"):
+                await completed(runner.run("wrong-agent", message))
+            model.assert_not_awaited()
+        self.assertEqual(await runner.session_service.get_events("wrong-agent"), [])
+
+    def test_tool_results_are_paired_with_the_event_author(self):
+        call = ToolCall(tool_call_id="shared", name="add_numbers", arguments={"a": 2, "b": 3})
+        history = [
+            AgentEvent(author="first", role="assistant", content=AssistantContent(tool_call=(call,))),
+            AgentEvent(author="second", role="tool", content=ToolContent(**call.model_dump(), result=5)),
+        ]
+        self.assertEqual(pending_tool_calls(history), (call,))
+        history.append(AgentEvent(
+            author="first", role="tool", content=ToolContent(**call.model_dump(), result=5),
+        ))
+        self.assertEqual(pending_tool_calls(history), ())
+
     async def test_text_and_reasoning_are_preserved_across_tool_calls(self):
-        runner = Runner(Agent("Use arithmetic tools.", tools=[add_numbers]), self.config)
+        runner = Runner(Agent(name="assistant", instruction="Use arithmetic tools.",
+                              tools=[add_numbers]), self.config)
         with patch("litellm.acompletion", side_effect=[
             model_reply(text="What is the second number?", think="Need a second operand."),
             model_reply(
@@ -94,6 +132,76 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(messages[-2]["tool_calls"][0]["id"], "call_1")
         self.assertEqual(messages[-1], {"role": "tool", "tool_call_id": "call_1", "content": "5"})
 
+    async def test_identity_and_json_prompt_are_used_after_tool_calls(self):
+        agent = Agent(
+            name="calculator",
+            description="Perform arithmetic using the registered tools.",
+            instruction="用中文回答，并提供计算依据。",
+            tools=[add_numbers],
+        )
+        config = RunnerConfig(llm={"model": "test/model", "json_mode": True})
+        runner = Runner(agent, config)
+        with patch("litellm.acompletion", side_effect=[
+            model_reply(calls=[("sum", "add_numbers", '{"a":2,"b":3}')]),
+            model_reply(text='{"answer":5}'),
+        ]) as completion:
+            streamed = [event async for event in runner.run("json", "Add 2 and 3")]
+            events = [event for event in streamed if not event.partial]
+
+        self.assertEqual(events[-1].content.text, '{"answer":5}')
+        self.assertTrue(all(event.author == "calculator" for event in streamed))
+        history = await runner.session_service.get_events("json")
+        self.assertTrue(all(event.author == "calculator" for event in history))
+        for call in completion.call_args_list:
+            self.assertEqual(call.kwargs["response_format"], {"type": "json_object"})
+            messages = call.kwargs["messages"]
+            self.assertEqual(sum(message["role"] == "system" for message in messages), 1)
+            system = messages[0]
+            self.assertEqual(system["role"], "system")
+            prompt = system["content"]
+            self.assertTrue(prompt.startswith(
+                "Your name is calculator.\n"
+                "Your role is: Perform arithmetic using the registered tools.\n\n",
+            ))
+            self.assertLess(prompt.index("Use the registered functions"),
+                            prompt.index("execution_outcome_unknown"))
+            self.assertLess(prompt.index("execution_outcome_unknown"),
+                            prompt.index("Respond to the user with a JSON object."))
+            self.assertTrue(prompt.endswith("\n\n" + agent.instruction))
+            self.assertTrue(prompt.removesuffix(agent.instruction).isascii())
+
+    async def test_followup_rebuilds_system_prompt_without_accumulating_it(self):
+        agent = Agent(name="assistant", instruction=" \n ")
+        runner = Runner(agent, self.config)
+        analyst = Runner(Agent(
+            name="analyst",
+            description="Analyze the available data.",
+            instruction="Explain your conclusions.",
+        ), self.config, session_service=runner.session_service)
+        with patch("litellm.acompletion", side_effect=[
+            model_reply(text="First answer"), model_reply(text="Second answer"),
+        ]) as completion:
+            await completed(runner.run("followup", "First question"))
+            await completed(analyst.run("followup", "Follow up"))
+
+        first, second = [call.kwargs["messages"] for call in completion.call_args_list]
+        self.assertTrue(first[0]["content"].startswith("Your name is assistant.\n\n"))
+        self.assertEqual(first[0]["content"], first[0]["content"].strip())
+        self.assertTrue(second[0]["content"].startswith("Your name is analyst.\n"))
+        self.assertIn("Your role is: Analyze the available data.", second[0]["content"])
+        self.assertTrue(second[0]["content"].endswith("\n\nExplain your conclusions."))
+        for messages in (first, second):
+            self.assertEqual(sum(message["role"] == "system" for message in messages), 1)
+            self.assertNotIn("Respond to the user with a JSON object.", messages[0]["content"])
+        self.assertEqual(second[1:], [
+            {"role": "user", "content": "First question"},
+            {"role": "assistant", "content": "First answer"},
+            {"role": "user", "content": "Follow up"},
+        ])
+        history = await runner.session_service.get_events("followup")
+        self.assertEqual([event.author for event in history],
+                         ["assistant", "assistant", "analyst", "analyst"])
+
     async def test_generic_configuration_routes_tool_calls(self):
         config = RunnerConfig(llm={
             "model": "gemini/gemini-flash-latest",
@@ -101,7 +209,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
             "json_mode": False,
             "completion_options": {"temperature": 0.2},
         })
-        runner = Runner(Agent(tools=[add_numbers]), config)
+        runner = Runner(Agent(name="assistant", tools=[add_numbers]), config)
         with patch("litellm.acompletion", side_effect=[
             model_reply(calls=[("call_1", "add_numbers", '{"a":3,"b":4}')]),
             model_reply(text="7"),
@@ -121,7 +229,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(completion.call_args.kwargs["messages"][-1]["content"], "7")
 
     async def test_users_with_same_session_id_have_independent_history_and_retry(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
         with patch("litellm.acompletion", side_effect=[
             RuntimeError("temporary failure"),
             model_reply(text="Bob's answer"),
@@ -158,10 +266,10 @@ class RunnerTests(IsolatedAsyncioTestCase):
             executed.append(number)
             return number
 
-        runner = Runner(Agent(tools=[remember]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[remember]), self.config)
         await runner.session_service.append_events("restore", [
-            AgentEvent(role="user", content=UserContent(text="Remember 4")),
-            AgentEvent(role="assistant", content=AssistantContent(tool_call=(
+            AgentEvent(author="assistant", role="user", content=UserContent(text="Remember 4")),
+            AgentEvent(author="assistant", role="assistant", content=AssistantContent(tool_call=(
                 ToolCall(tool_call_id="call_1", name="remember", arguments={"number": 4}),
             ))),
         ])
@@ -189,14 +297,14 @@ class RunnerTests(IsolatedAsyncioTestCase):
             executed.append(number)
             return number
 
-        runner = Runner(Agent(tools=[remember]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[remember]), self.config)
         first = ToolCall(tool_call_id="saved", name="remember", arguments={"number": 1})
         missing = ToolCall(tool_call_id="missing", name="remember", arguments={"number": 2})
         await runner.session_service.append_events("restore", [
-            AgentEvent(role="user", content=UserContent(text="Remember both"), round_id="old"),
-            AgentEvent(role="assistant", content=AssistantContent(tool_call=(first, missing)),
+            AgentEvent(author="previous", role="user", content=UserContent(text="Remember both"), round_id="old"),
+            AgentEvent(author="previous", role="assistant", content=AssistantContent(tool_call=(first, missing)),
                        round_id="old"),
-            AgentEvent(role="tool", content=ToolContent(**first.model_dump(), result=1),
+            AgentEvent(author="previous", role="tool", content=ToolContent(**first.model_dump(), result=1),
                        round_id="old"),
         ])
         with patch("litellm.acompletion", side_effect=[
@@ -217,16 +325,17 @@ class RunnerTests(IsolatedAsyncioTestCase):
         history = await runner.session_service.get_events("restore")
         tools = [event for event in history if event.role == "tool"]
         self.assertEqual([event.content.tool_call_id for event in tools], ["saved", "missing", "new"])
+        self.assertEqual([event.author for event in tools], ["previous", "previous", "assistant"])
         self.assertEqual(tools[1].round_id, "old")
         users = [event for event in history if event.role == "user"]
         self.assertNotEqual(users[-1].round_id, "old")
         self.assertTrue(users[-1].round_id)
 
     async def test_partial_tool_arguments_are_never_executed_on_recovery(self):
-        runner = Runner(Agent(tools=[add_numbers]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[add_numbers]), self.config)
         await runner.session_service.append_events("partial", [
-            AgentEvent(role="user", content=UserContent(text="Add two numbers")),
-            AgentEvent(role="assistant", partial=True, status="failed", content=AssistantContent(
+            AgentEvent(author="assistant", role="user", content=UserContent(text="Add two numbers")),
+            AgentEvent(author="assistant", role="assistant", partial=True, status="failed", content=AssistantContent(
                 text="Starting", tool_call=(ToolCall(
                     tool_call_id="unfinished", name="add_numbers", arguments='{"a":',
                 ),),
@@ -241,7 +350,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
                              for event in await runner.session_service.get_events("partial")))
 
     async def test_multiple_tool_results_include_failed_calls(self):
-        runner = Runner(Agent(tools=[add_numbers]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[add_numbers]), self.config)
         with patch("litellm.acompletion", side_effect=[
             model_reply(calls=[
                 ("valid", "add_numbers", '{"a":4,"b":2}'),
@@ -262,7 +371,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
                          ["valid", "invalid", "missing"])
 
     async def test_live_fragments_and_interleaved_calls_are_saved_in_order(self):
-        runner = Runner(Agent(tools=[add_numbers]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[add_numbers]), self.config)
         release = asyncio.Event()
 
         async def model():
@@ -302,7 +411,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(await runner.session_service.get_round_status("live"), "completed")
 
     async def test_cancel_drains_remaining_fragments_and_saves_before_correction(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
         generated = asyncio.Event()
         closed = asyncio.Event()
 
@@ -340,7 +449,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(interrupted.status, "cancelled")
 
     async def test_failed_stream_drains_all_fragments_before_raising(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
 
         async def model():
             for number in range(1, 6):
@@ -364,7 +473,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
                          {"role": "assistant", "content": "12345"})
 
     async def test_truncation_and_unsaved_complete_event_report_failure(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
 
         async def truncated():
             yield chunk(text="cut off")
@@ -400,7 +509,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
             executed.append(number)
             return number
 
-        runner = Runner(Agent(tools=[remember]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[remember]), self.config)
         service = runner.session_service
         append = service.append_events
 
@@ -425,7 +534,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(await service.get_round_status("unsaved"), "failed")
 
     async def test_cleanup_binding_errors_preserve_original_connection_failure(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
         service = runner.session_service
         append = service.append_events
         update = service.set_round_status
@@ -461,7 +570,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(await service.get_round_status("lost"), "running")
 
     async def test_unsaved_tool_result_reports_error_and_is_not_delivered(self):
-        runner = Runner(Agent(tools=[add_numbers]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[add_numbers]), self.config)
         service = runner.session_service
         append = service.append_events
 
@@ -485,7 +594,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(await service.get_round_status("unsaved"), "failed")
 
     async def test_final_status_save_failure_is_reported_after_answer_is_saved(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
         service = runner.session_service
         update = service.set_round_status
 
@@ -507,7 +616,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertIn(answer, delivered)
 
     async def test_cancel_after_final_answer_save_preserves_completed_status(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
         service = runner.session_service
         update = service.set_round_status
         saving_status = asyncio.Event()
@@ -543,7 +652,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
             asyncio.run_coroutine_threadsafe(release.wait(), loop).result(timeout=3)
             return number
 
-        runner = Runner(Agent(tools=[remember]), self.config)
+        runner = Runner(Agent(name="assistant", tools=[remember]), self.config)
         with patch("litellm.acompletion", return_value=model_reply(calls=[
             ("a", "remember", '{"number":1}'), ("b", "remember", '{"number":2}'),
         ])) as llm:
@@ -562,7 +671,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(await runner.session_service.get_round_status("tools"), "cancelled")
 
     async def test_cancel_is_scoped_to_user_and_session(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
         release = asyncio.Event()
         entered = asyncio.Event()
 
@@ -603,7 +712,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
             self.assertEqual(await runner.session_service.get_round_status("empty"), "cancelled")
 
     async def test_cli_prints_each_delta_once_and_ctrl_c_returns_to_input(self):
-        runner = Runner(Agent(), self.config)
+        runner = Runner(Agent(name="assistant"), self.config)
         shown = asyncio.Event()
         writes = []
 
@@ -633,12 +742,13 @@ class RunnerTests(IsolatedAsyncioTestCase):
 
     def test_event_validation_and_json_round_trip(self):
         event = AgentEvent(
+            author="assistant",
             role="assistant", content=AssistantContent(text="Which number?"), round_id="round-1",
         )
         self.assertEqual(
             AgentEvent.model_validate_json(event.model_dump_json(exclude_defaults=True)), event,
         )
         with self.assertRaises(ValidationError):
-            AgentEvent(role="tool", content=UserContent(text="wrong role"))
+            AgentEvent(author="assistant", role="tool", content=UserContent(text="wrong role"))
         with self.assertRaises(ValidationError):
-            AgentEvent(role="assistant", content=UserContent(text="wrong content type"))
+            AgentEvent(author="assistant", role="assistant", content=UserContent(text="wrong content type"))

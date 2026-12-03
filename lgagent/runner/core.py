@@ -42,9 +42,11 @@ class Runner:
     ) -> AsyncIterator[AgentEvent]:
         """Stream generated events. Omit message to resume an unfinished round."""
         if isinstance(message, str):
-            message = AgentEvent(role="user", content=UserContent(text=message))
+            message = AgentEvent(author=self.agent.name, role="user", content=UserContent(text=message))
         if message is not None and (message.role != "user" or message.partial):
             raise ValueError("Runner.run accepts a complete user event as its input message")
+        if message is not None and message.author != self.agent.name:
+            raise ValueError("Input event author must match the runner's agent name")
 
         cancelled = asyncio.Event()
         queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
@@ -86,7 +88,7 @@ class Runner:
             try:
                 if content.text or content.think or content.tool_call:
                     await service.append_events(session_id, [AgentEvent(
-                        role="assistant", content=content, partial=True,
+                        author=self.agent.name, role="assistant", content=content, partial=True,
                         round_id=round_id, status=round_status,
                     )], user_id=user_id)
             except Exception as error:
@@ -118,7 +120,7 @@ class Runner:
                             request = next(event for event in reversed(history)
                                            if not event.partial and event.role == "assistant")
                             recovered = [AgentEvent(
-                                role="tool", round_id=request.round_id,
+                                author=request.author, role="tool", round_id=request.round_id,
                                 content=ToolContent(**call.model_dump(), result={
                                     "error": "execution_outcome_unknown",
                                     "message": "The tool may have executed, but its result was not saved.",
