@@ -197,7 +197,9 @@ PostgreSQL 使用可选依赖：
 python -m pip install -e ".[postgres]"
 ```
 
-部署时由**一个初始化进程**创建表，再启动 worker。首版使用两张表，无旧数据库迁移；worker 不自动运行 DDL。`session_events.author` 是非空的 `TEXT` 列，保存事件关联的 Agent 名称，JSON `payload` 中也包含 `author` 字段。同一会话内不同 Agent 的事件仍统一按 `seq` 排序。`initialize()` 只创建缺失的表，不更新已有表结构。初始化示例：
+部署时由**一个初始化进程**创建表，再启动 worker。完整建表 SQL 集中放在 [`sql/postgresql/001_init.sql`](sql/postgresql/001_init.sql)，执行方式与重新生成方法见 [`sql/postgresql/README.md`](sql/postgresql/README.md)。当前项目按初始化方式维护表结构；worker 不自动运行 DDL。
+
+首版使用两张表。`session_events.author` 是非空的 `TEXT` 列，保存事件关联的 Agent 名称，JSON `payload` 中也包含 `author` 字段。同一会话内不同 Agent 的事件仍统一按 `seq` 排序。也可以通过下面的 `initialize()` 示例初始化，与执行 SQL 脚本任选一种；该方法只创建缺失的表，不更新已有表结构：
 
 ```python
 import asyncio
