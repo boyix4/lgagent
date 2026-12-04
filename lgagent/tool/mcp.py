@@ -21,8 +21,8 @@ MCP_TOOL_SCHEMAS = (
         "function": {
             "name": "discover_mcp_tools",
             "description": (
-                "Find MCP tools by server and keywords. Returns their names, descriptions, "
-                "and input schemas. Reuse these definitions in later turns. "
+                "Find MCP tool summaries by server and keywords. Returns only names and descriptions. "
+                "Select relevant tools, then use load_mcp_tools to load their complete definitions. "
                 "Use an empty query to browse. If has_more is true and you need more tools, "
                 "call again with offset=next_offset and the same server and query. "
                 "Start at offset 0 when changing the server or query."
@@ -43,9 +43,34 @@ MCP_TOOL_SCHEMAS = (
     {
         "type": "function",
         "function": {
+            "name": "load_mcp_tools",
+            "description": (
+                "Load complete definitions for selected MCP tools using their exact original names. "
+                "Returns all requested tools, including inputSchema and optional outputSchema, "
+                "in one result without pagination. Reuse these definitions in later turns."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "server": {"type": "string"},
+                    "tools": {
+                        "type": "array",
+                        "items": {"type": "string", "minLength": 1},
+                        "minItems": 1,
+                    },
+                },
+                "required": ["server", "tools"],
+                "additionalProperties": False,
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "call_mcp_tool",
             "description": (
-                "Execute a previously discovered MCP tool using its input schema. "
+                "Execute an MCP tool whose complete definition was loaded with load_mcp_tools. "
+                "Use its inputSchema to construct arguments. "
                 "Supply the server, original tool name, and argument object."
             ),
             "parameters": {
@@ -61,6 +86,7 @@ MCP_TOOL_SCHEMAS = (
         },
     },
 )
+MCP_TOOL_NAMES = frozenset(schema["function"]["name"] for schema in MCP_TOOL_SCHEMAS)
 
 
 class MCPTools(BaseModel):
@@ -162,7 +188,7 @@ class _Connection:
 
 
 class MCPManager:
-    """Cache server catalogs and retain discovered definitions per conversation."""
+    """Cache server catalogs and retain loaded definitions per conversation."""
 
     def __init__(self, servers: Iterable[MCPTools]) -> None:
         self._servers = {server.name: server for server in servers}
@@ -170,7 +196,7 @@ class MCPManager:
         self._catalogs: dict[str, tuple[float, dict[str, dict[str, Any]]]] = {}
         self._catalog_locks = {name: asyncio.Lock() for name in self._servers}
         self._versions = {name: 0 for name in self._servers}
-        self._discovered: dict[SessionKey, dict[tuple[str, str], dict[str, Any]]] = {}
+        self._loaded: dict[SessionKey, dict[tuple[str, str], dict[str, Any]]] = {}
         self._closed = False
 
     def _invalidate(self, server: str) -> None:
@@ -220,12 +246,12 @@ class MCPManager:
                         raise ValueError("MCP server returned a repeated tools/list cursor")
                     cursors.add(cursor)
             if self._versions[server] != version:
-                raise ValueError("MCP directory changed while loading; discover again")
+                raise ValueError("MCP directory changed while loading; retry the request")
             self._catalogs[server] = (monotonic(), tools)
             return tools
 
     async def execute(self, key: SessionKey, name: str, arguments: dict[str, Any]) -> Any:
-        """Dispatch the two fixed model-facing tools; never replay a remote call."""
+        """Dispatch the fixed model-facing tools; never replay a remote call."""
         if self._closed:
             raise RuntimeError("MCPManager is closed")
         from jsonschema import validate
@@ -238,6 +264,8 @@ class MCPManager:
             raise ValueError(f"Unknown MCP server {server!r}")
         if name == "discover_mcp_tools":
             return await self._discover(key, **arguments)
+        if name == "load_mcp_tools":
+            return await self._load(key, **arguments)
         return await self._call(key, **arguments)
 
     async def _discover(
@@ -259,10 +287,26 @@ class MCPManager:
         has_more = next_offset < len(matches)
         return {
             "server": server,
-            "tools": deepcopy([tool for _, tool in page]),
+            "tools": [
+                {"name": tool["name"], "description": tool.get("description", "")}
+                for _, tool in page
+            ],
             "has_more": has_more,
             "next_offset": next_offset if has_more else None,
         }
+
+    async def _load(self, key: SessionKey, server: str, tools: list[str]) -> dict[str, Any]:
+        catalog = await self._catalog(key, server)
+        names = list(dict.fromkeys(tools))
+        missing = [name for name in names if name not in catalog]
+        if missing:
+            return {
+                "error": "tool_not_found",
+                "message": "Some tools are unavailable. Use discover_mcp_tools to find available tools.",
+                "server": server,
+                "missing_tools": missing,
+            }
+        return {"server": server, "tools": deepcopy([catalog[name] for name in names])}
 
     async def _call(
         self, key: SessionKey, server: str, tool: str, arguments: dict[str, Any],
@@ -274,14 +318,14 @@ class MCPManager:
         )
         from referencing import Registry
 
-        known = self._discovered.get(key, {}).get((server, tool))
+        known = self._loaded.get(key, {}).get((server, tool))
         if known is None:
-            return {"error": "tool_not_discovered", "message": "Discover this tool before calling it."}
+            return {"error": "tool_not_loaded", "message": "Load this tool with load_mcp_tools before calling it."}
         session = await self._session(key, server)
         catalog = await self._catalog(key, server)
         if catalog.get(tool) != known:
-            self._discovered[key].pop((server, tool), None)
-            return {"error": "tool_definition_changed", "message": "Discover this tool again."}
+            self._loaded[key].pop((server, tool), None)
+            return {"error": "tool_definition_changed", "message": "Reload this tool with load_mcp_tools."}
         validate(arguments, known["inputSchema"], registry=Registry())
         try:
             async with asyncio.timeout(self._servers[server].timeout_seconds):
@@ -315,17 +359,20 @@ class MCPManager:
                 block["unsupported"] = True
         return result
 
-    def remember(self, key: SessionKey, result: dict[str, Any]) -> None:
-        """Commit discovery only after its tool-result event has been saved."""
-        known = self._discovered.setdefault(key, {})
+    def remember_loaded(self, key: SessionKey, result: dict[str, Any]) -> None:
+        """Commit complete definitions only after their tool-result event has been saved."""
+        definitions = {}
         for tool in result["tools"]:
-            known[(result["server"], tool["name"])] = deepcopy(tool)
+            if "inputSchema" not in tool:
+                raise ValueError("MCP tool definitions must include inputSchema")
+            definitions[(result["server"], tool["name"])] = deepcopy(tool)
+        self._loaded.setdefault(key, {}).update(definitions)
 
     async def aclose(self) -> None:
         self._closed = True
         connections = list(self._connections.values())
         self._connections.clear()
-        self._discovered.clear()
+        self._loaded.clear()
         self._catalogs.clear()
         results = await asyncio.gather(*(connection.aclose() for connection in connections), return_exceptions=True)
         errors = [result for result in results if isinstance(result, BaseException)]

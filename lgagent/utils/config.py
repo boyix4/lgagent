@@ -5,6 +5,28 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, field_validator
 
 
+class DatabaseConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    url: SecretStr
+    test_url: SecretStr | None = None
+
+    @field_validator("url", "test_url")
+    @classmethod
+    def check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        url = value.get_secret_value().strip()
+        if not url.startswith("postgresql+asyncpg://"):
+            raise ValueError("Use a postgresql+asyncpg database URL")
+        return SecretStr(url)
+
+    @classmethod
+    def from_file(cls, path: str | Path = "database.local.toml") -> "DatabaseConfig":
+        with Path(path).open("rb") as file:
+            return cls.model_validate(tomllib.load(file))
+
+
 class ModelConfig(BaseModel):
     model_config = ConfigDict(
         extra="forbid", frozen=True, hide_input_in_errors=True, str_strip_whitespace=True,

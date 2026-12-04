@@ -27,8 +27,16 @@ class FakeSession:
         self.tools = [Tool(
             name="echo", description="REMOTE_DETAIL_SENTINEL: Echo text",
             inputSchema={
+                "description": "INPUT_SCHEMA_SENTINEL",
                 "type": "object", "properties": {"value": {"type": "string"}},
                 "required": ["value"], "additionalProperties": False,
+            },
+            outputSchema={
+                "description": "OUTPUT_SCHEMA_SENTINEL",
+                "type": "object", "properties": {
+                    "value": {"type": "string"}, "calls": {"type": "integer"},
+                },
+                "required": ["value", "calls"], "additionalProperties": False,
             },
         )]
         self.list_calls = []
@@ -75,17 +83,24 @@ class MCPTests(IsolatedAsyncioTestCase):
     def test_configuration_and_fixed_tool_registration(self):
         agent = Agent(name="assistant", tools=[self.server, self.server.model_copy(update={"name": "other"})])
         self.assertEqual([item["function"]["name"] for item in agent.tool_schemas],
-                         ["discover_mcp_tools", "call_mcp_tool"])
+                         ["discover_mcp_tools", "load_mcp_tools", "call_mcp_tool"])
         self.assertEqual(list(agent.mcp_tools), ["docs", "other"])
         self.assertNotIn("REMOTE_DETAIL_SENTINEL", json.dumps(agent.tool_schemas))
         with self.assertRaisesRegex(ValueError, "Duplicate MCP server"):
             Agent(name="assistant", tools=[self.server, self.server])
 
+        def discover_mcp_tools():
+            return None
+
+        def load_mcp_tools():
+            return None
+
         def call_mcp_tool():
             return None
 
-        with self.assertRaisesRegex(ValueError, "Reserved MCP tool"):
-            Agent(name="assistant", tools=[call_mcp_tool, self.server])
+        for tool in (discover_mcp_tools, load_mcp_tools, call_mcp_tool):
+            with self.subTest(tool=tool.__name__), self.assertRaisesRegex(ValueError, "Reserved MCP tool"):
+                Agent(name="assistant", tools=[tool, self.server])
         for options in ({"transport": "stdio"}, {"command": "python"}, {"url": "file://bad"}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 MCPTools(name="invalid", description="Invalid", **options)
@@ -99,6 +114,8 @@ class MCPTests(IsolatedAsyncioTestCase):
         ))
         self.assertEqual(self.fake.list_calls, [None, "25"])
         self.assertTrue(all(len(result["tools"]) == 20 and result["has_more"] for result in results))
+        self.assertTrue(all(set(tool) == {"name", "description"} for result in results for tool in result["tools"]))
+        self.assertNotIn(self.key, self.manager._loaded)
         first = results[0]
         self.assertEqual(first["next_offset"], 20)
         second = await self.manager.execute(self.key, "discover_mcp_tools", {
@@ -152,34 +169,120 @@ class MCPTests(IsolatedAsyncioTestCase):
         self.assertIsNone(missing["next_offset"])
         self.assertEqual(self.fake.list_calls, [None, "25"])
 
-    async def test_discovery_is_committed_per_conversation_and_arguments_are_validated(self):
+    async def test_summaries_omit_schemas_and_default_missing_descriptions(self):
+        self.fake.tools.append(Tool(name="unnamed_description", inputSchema={"type": "object"}))
         result = await self.manager.execute(self.key, "discover_mcp_tools", {"server": "docs"})
+        self.assertEqual(result["tools"], [
+            {"name": "echo", "description": self.fake.tools[0].description},
+            {"name": "unnamed_description", "description": ""},
+        ])
+        self.assertNotIn("INPUT_SCHEMA_SENTINEL", json.dumps(result))
+        self.assertNotIn("OUTPUT_SCHEMA_SENTINEL", json.dumps(result))
+
+    async def test_loading_returns_all_selected_definitions_without_pagination(self):
+        self.fake.tools.extend(Tool(
+            name=f"tool_{index:02}", inputSchema={"type": "object"},
+        ) for index in range(25))
+        await self.manager.execute(self.key, "discover_mcp_tools", {"server": "docs"})
+        names = [*(f"tool_{index:02}" for index in reversed(range(25))), "echo"]
+        result = await self.manager.execute(self.key, "load_mcp_tools", {
+            "server": "docs", "tools": [names[0], *names, names[-1]],
+        })
+        self.assertEqual(set(result), {"server", "tools"})
+        self.assertEqual([tool["name"] for tool in result["tools"]], names)
+        self.assertGreater(len(result["tools"]), self.server.discovery_limit)
+        self.assertEqual(result["tools"][-1]["inputSchema"], self.fake.tools[0].inputSchema)
+        self.assertEqual(result["tools"][-1]["outputSchema"], self.fake.tools[0].outputSchema)
+        self.assertNotIn(self.key, self.manager._loaded)
+        result["tools"][-1]["inputSchema"]["properties"]["value"]["type"] = "integer"
+        again = await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": ["echo"]})
+        self.assertEqual(again["tools"][0]["inputSchema"]["properties"]["value"]["type"], "string")
+        self.manager.remember_loaded(self.key, again)
+        repeated = await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": ["echo"]})
+        self.assertEqual(repeated, again)
+        self.assertEqual(self.fake.list_calls, [None, "25"])
+        self.assertEqual(self.fake.call_calls, [])
+
+    async def test_loading_validates_names_and_rejects_pagination(self):
+        for tools in (None, [], "echo", {}, [""], [1], [True], [{}]):
+            with self.subTest(tools=tools), self.assertRaises(ValidationError):
+                await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": tools})
+        with self.assertRaises(ValidationError):
+            await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs"})
+        for options in ({"limit": 1}, {"offset": 0}, {"query": "echo"}):
+            with self.subTest(options=options), self.assertRaises(ValidationError):
+                await self.manager.execute(self.key, "load_mcp_tools", {
+                    "server": "docs", "tools": ["echo"], **options,
+                })
+        with self.assertRaisesRegex(ValueError, "Unknown MCP server"):
+            await self.manager.execute(self.key, "load_mcp_tools", {"server": "unknown", "tools": ["echo"]})
+        self.assertEqual(self.fake.list_calls, [])
+
+    async def test_missing_tool_fails_the_entire_load(self):
+        result = await self.manager.execute(self.key, "load_mcp_tools", {
+            "server": "docs", "tools": ["echo", "absent", "echo", "missing", "absent"],
+        })
+        self.assertEqual(result["error"], "tool_not_found")
+        self.assertEqual(result["server"], "docs")
+        self.assertEqual(result["missing_tools"], ["absent", "missing"])
+        self.assertNotIn("tools", result)
+        self.assertNotIn(self.key, self.manager._loaded)
+        call = {"server": "docs", "tool": "echo", "arguments": {"value": "one"}}
+        self.assertEqual((await self.manager.execute(self.key, "call_mcp_tool", call))["error"], "tool_not_loaded")
+        self.assertEqual(self.fake.call_calls, [])
+
+    async def test_loading_is_committed_per_conversation_and_arguments_are_validated(self):
+        summaries = await self.manager.execute(self.key, "discover_mcp_tools", {"server": "docs"})
         call = {"server": "docs", "tool": "echo", "arguments": {"value": "one"}}
         self.assertEqual((await self.manager.execute(self.key, "call_mcp_tool", call))["error"],
-                         "tool_not_discovered")
-        self.manager.remember(self.key, result)
+                         "tool_not_loaded")
+        with self.assertRaisesRegex(ValueError, "inputSchema"):
+            self.manager.remember_loaded(self.key, summaries)
+        self.assertNotIn(self.key, self.manager._loaded)
+        result = await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": ["echo"]})
+        self.assertEqual((await self.manager.execute(self.key, "call_mcp_tool", call))["error"], "tool_not_loaded")
+        self.manager.remember_loaded(self.key, result)
+        result["tools"][0]["inputSchema"]["properties"]["value"]["type"] = "integer"
         self.assertEqual((await self.manager.execute(self.key, "call_mcp_tool", call))["structuredContent"]["value"], "one")
         for key in (("bob", "main"), ("alice", "other")):
-            self.assertEqual((await self.manager.execute(key, "call_mcp_tool", call))["error"], "tool_not_discovered")
+            self.assertEqual((await self.manager.execute(key, "call_mcp_tool", call))["error"], "tool_not_loaded")
         with self.assertRaises(ValidationError):
             await self.manager.execute(self.key, "call_mcp_tool", {**call, "arguments": {"value": 1}})
         self.assertEqual(len(self.fake.call_calls), 1)
 
-    async def test_expired_catalog_and_changed_definitions_require_discovery(self):
-        result = await self.manager.execute(self.key, "discover_mcp_tools", {"server": "docs"})
-        self.manager.remember(self.key, result)
+    async def test_expired_catalog_and_changed_definitions_require_reloading(self):
+        result = await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": ["echo"]})
+        self.manager.remember_loaded(self.key, result)
         self.fake.tools[0] = self.fake.tools[0].model_copy(update={"description": "New definition"})
         with patch("lgagent.tool.mcp.monotonic", return_value=monotonic() + 301):
             result = await self.manager.execute(self.key, "call_mcp_tool", {
                 "server": "docs", "tool": "echo", "arguments": {"value": "one"},
             })
         self.assertEqual(result["error"], "tool_definition_changed")
+        self.assertNotIn(("docs", "echo"), self.manager._loaded[self.key])
         self.assertEqual(self.fake.list_calls, [None, None])
         self.assertEqual(self.fake.call_calls, [])
 
+    async def test_catalog_invalidation_allows_reloading_changed_details(self):
+        result = await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": ["echo"]})
+        self.manager.remember_loaded(self.key, result)
+        schema = {**self.fake.tools[0].inputSchema, "description": "Updated schema"}
+        self.fake.tools[0] = self.fake.tools[0].model_copy(update={"inputSchema": schema})
+        self.manager._invalidate("docs")
+        call = {"server": "docs", "tool": "echo", "arguments": {"value": "one"}}
+        self.assertEqual((await self.manager.execute(self.key, "call_mcp_tool", call))["error"],
+                         "tool_definition_changed")
+        self.assertEqual((await self.manager.execute(self.key, "call_mcp_tool", call))["error"], "tool_not_loaded")
+        result = await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": ["echo"]})
+        self.assertEqual(result["tools"][0]["inputSchema"], schema)
+        self.manager.remember_loaded(self.key, result)
+        self.assertEqual((await self.manager.execute(self.key, "call_mcp_tool", call))["structuredContent"]["value"], "one")
+        self.assertEqual(self.fake.list_calls, [None, None])
+        self.assertEqual(len(self.fake.call_calls), 1)
+
     async def test_remote_failures_do_not_replay_calls(self):
-        result = await self.manager.execute(self.key, "discover_mcp_tools", {"server": "docs"})
-        self.manager.remember(self.key, result)
+        result = await self.manager.execute(self.key, "load_mcp_tools", {"server": "docs", "tools": ["echo"]})
+        self.manager.remember_loaded(self.key, result)
         self.fake.error = TimeoutError("lost response")
         call = {"server": "docs", "tool": "echo", "arguments": {"value": "one"}}
         result = await self.manager.execute(self.key, "call_mcp_tool", call)
@@ -194,7 +297,30 @@ class MCPTests(IsolatedAsyncioTestCase):
         self.assertEqual(result["error"], "execution_outcome_unknown")
         self.assertEqual(len(self.fake.call_calls), 3)
 
-    async def test_failed_discovery_save_does_not_change_loaded_state(self):
+    async def test_summaries_and_failed_loads_do_not_enable_calls(self):
+        service = InMemorySessionService()
+        self.addAsyncCleanup(service.aclose)
+        runner = Runner(Agent(name="assistant", tools=[self.server]),
+                        RunnerConfig(llm={"model": "test/model"}), session_service=service)
+        with (
+            patch.object(runner.mcp, "_session", AsyncMock(return_value=self.fake)),
+            patch("litellm.acompletion", side_effect=[
+                model_reply(calls=[("find", "discover_mcp_tools", '{"server":"docs"}')]),
+                model_reply(calls=[("first", "call_mcp_tool", '{"server":"docs","tool":"echo","arguments":{"value":"one"}}')]),
+                model_reply(calls=[("load", "load_mcp_tools", '{"server":"docs","tools":["echo","absent"]}')]),
+                model_reply(calls=[("second", "call_mcp_tool", '{"server":"docs","tool":"echo","arguments":{"value":"two"}}')]),
+                model_reply(text="Tool details are required."),
+            ]),
+        ):
+            async with runner:
+                events = await completed(runner.run("main", "Find tools", user_id="alice"))
+                self.assertNotIn(self.key, runner.mcp._loaded)
+        errors = [event.content.result["error"] for event in events
+                  if isinstance(event.content, ToolContent) and "error" in event.content.result]
+        self.assertEqual(errors, ["tool_not_loaded", "tool_not_found", "tool_not_loaded"])
+        self.assertEqual(self.fake.call_calls, [])
+
+    async def test_failed_detail_save_does_not_change_loaded_state(self):
         service = InMemorySessionService()
         runner = Runner(Agent(name="assistant", tools=[self.server]),
                         RunnerConfig(llm={"model": "test/model"}), session_service=service)
@@ -202,27 +328,30 @@ class MCPTests(IsolatedAsyncioTestCase):
 
         async def save(session_id, events, **kwargs):
             if any(isinstance(event.content, ToolContent) for event in events):
-                raise RuntimeError("Could not save discovery")
+                raise RuntimeError("Could not save tool details")
             await append(session_id, events, **kwargs)
 
         with (
             patch.object(runner.mcp, "_session", AsyncMock(return_value=self.fake)),
             patch.object(service, "append_events", side_effect=save),
             patch("litellm.acompletion", return_value=model_reply(
-                calls=[("find", "discover_mcp_tools", '{"server":"docs"}')],
+                calls=[("load", "load_mcp_tools", '{"server":"docs","tools":["echo"]}')],
             )),
         ):
             async with runner:
-                with self.assertRaisesRegex(RuntimeError, "Could not save discovery"):
+                with self.assertRaisesRegex(RuntimeError, "Could not save tool details"):
                     await completed(runner.run("main", "Find tools", user_id="alice"))
-                self.assertNotIn(self.key, runner.mcp._discovered)
+                self.assertNotIn(self.key, runner.mcp._loaded)
+                self.assertEqual(self.fake.call_calls, [])
         await service.aclose()
 
     async def test_shutdown_waits_for_started_mcp_call_and_saves_its_result(self):
         service = InMemorySessionService()
         runner = Runner(Agent(name="assistant", tools=[self.server]),
                         RunnerConfig(llm={"model": "test/model"}), session_service=service)
-        runner.mcp.remember(self.key, {"server": "docs", "tools": [self.fake.tools[0].model_dump(exclude_none=True)]})
+        runner.mcp.remember_loaded(self.key, {
+            "server": "docs", "tools": [self.fake.tools[0].model_dump(exclude_none=True)],
+        })
         started = asyncio.Event()
         release = asyncio.Event()
         call = self.fake.call_tool
@@ -256,10 +385,15 @@ class MCPTests(IsolatedAsyncioTestCase):
         service = InMemorySessionService()
         runner = Runner(Agent(name="assistant", tools=[self.server]),
                         RunnerConfig(llm={"model": "test/model"}), session_service=service)
+        self.fake.tools.append(Tool(
+            name="unused", description="An unselected tool",
+            inputSchema={"type": "object", "description": "UNSELECTED_SCHEMA_SENTINEL"},
+        ))
         with (
             patch.object(runner.mcp, "_session", AsyncMock(return_value=self.fake)),
             patch("litellm.acompletion", side_effect=[
-                model_reply(calls=[("find", "discover_mcp_tools", '{"server":"docs","query":"echo"}')]),
+                model_reply(calls=[("find", "discover_mcp_tools", '{"server":"docs"}')]),
+                model_reply(calls=[("load", "load_mcp_tools", '{"server":"docs","tools":["echo"]}')]),
                 model_reply(calls=[("first", "call_mcp_tool", '{"server":"docs","tool":"echo","arguments":{"value":"one"}}')]),
                 model_reply(text="One"),
                 model_reply(calls=[("second", "call_mcp_tool", '{"server":"docs","tool":"echo","arguments":{"value":"two"}}')]),
@@ -268,15 +402,24 @@ class MCPTests(IsolatedAsyncioTestCase):
         ):
             async with runner:
                 await completed(runner.run("main", "First", user_id="alice"))
+                self.assertEqual(set(runner.mcp._loaded[self.key]), {("docs", "echo")})
                 await completed(runner.run("main", "Second", user_id="alice"))
         requests = [call.kwargs for call in model.call_args_list]
         for request in requests:
             self.assertEqual(request["messages"][0], requests[0]["messages"][0])
             self.assertEqual(request["tools"], requests[0]["tools"])
             self.assertNotIn("REMOTE_DETAIL_SENTINEL", request["messages"][0]["content"])
+            self.assertNotIn("INPUT_SCHEMA_SENTINEL", json.dumps(request["tools"]))
+            self.assertNotIn("UNSELECTED_SCHEMA_SENTINEL", json.dumps(request["messages"]))
         self.assertIn("REMOTE_DETAIL_SENTINEL", requests[1]["messages"][-1]["content"])
+        self.assertNotIn("INPUT_SCHEMA_SENTINEL", json.dumps(requests[1]["messages"]))
+        self.assertNotIn("OUTPUT_SCHEMA_SENTINEL", json.dumps(requests[1]["messages"]))
+        self.assertIn("INPUT_SCHEMA_SENTINEL", requests[2]["messages"][-1]["content"])
+        self.assertIn("OUTPUT_SCHEMA_SENTINEL", requests[2]["messages"][-1]["content"])
         history = await service.get_events("main", user_id="alice")
         self.assertEqual(sum(isinstance(event.content, ToolContent) and event.content.name == "discover_mcp_tools"
+                             for event in history), 1)
+        self.assertEqual(sum(isinstance(event.content, ToolContent) and event.content.name == "load_mcp_tools"
                              for event in history), 1)
         self.assertEqual(len(self.fake.list_calls), 1)
         self.assertEqual(len(self.fake.call_calls), 2)
@@ -294,8 +437,10 @@ class MCPTests(IsolatedAsyncioTestCase):
         config = RunnerConfig(llm={"model": "test/model"})
         async with Runner(Agent(name="assistant", tools=[server]), config) as runner:
             for name in ("stdio", "other"):
-                result = await manager.execute(self.key, "discover_mcp_tools", {"server": name})
-                manager.remember(self.key, result)
+                summaries = await manager.execute(self.key, "discover_mcp_tools", {"server": name})
+                self.assertNotIn("inputSchema", summaries["tools"][0])
+                result = await manager.execute(self.key, "load_mcp_tools", {"server": name, "tools": ["echo"]})
+                manager.remember_loaded(self.key, result)
             call = {"server": "stdio", "tool": "echo", "arguments": {"value": "one"}}
             first = await manager.execute(self.key, "call_mcp_tool", call)
             second = await manager.execute(self.key, "call_mcp_tool", call)
@@ -306,8 +451,10 @@ class MCPTests(IsolatedAsyncioTestCase):
             self.assertEqual(first["structuredContent"]["pid"], second["structuredContent"]["pid"])
             self.assertNotEqual(first["structuredContent"]["pid"], other["structuredContent"]["pid"])
             bob = ("bob", "main")
-            result = await manager.execute(bob, "discover_mcp_tools", {"server": "stdio"})
-            manager.remember(bob, result)
+            await manager.execute(bob, "discover_mcp_tools", {"server": "stdio"})
+            self.assertEqual((await manager.execute(bob, "call_mcp_tool", call))["error"], "tool_not_loaded")
+            result = await manager.execute(bob, "load_mcp_tools", {"server": "stdio", "tools": ["echo"]})
+            manager.remember_loaded(bob, result)
             isolated = await manager.execute(bob, "call_mcp_tool", call)
             self.assertEqual(isolated["structuredContent"]["calls"], 1)
             self.assertNotEqual(first["structuredContent"]["pid"], isolated["structuredContent"]["pid"])
@@ -336,8 +483,10 @@ class MCPTests(IsolatedAsyncioTestCase):
         async with server.session_manager.run():
             with patch("httpx.AsyncClient", side_effect=create_client):
                 try:
-                    result = await manager.execute(self.key, "discover_mcp_tools", {"server": "http"})
-                    manager.remember(self.key, result)
+                    summaries = await manager.execute(self.key, "discover_mcp_tools", {"server": "http"})
+                    self.assertNotIn("inputSchema", summaries["tools"][0])
+                    result = await manager.execute(self.key, "load_mcp_tools", {"server": "http", "tools": ["echo"]})
+                    manager.remember_loaded(self.key, result)
                     result = await manager.execute(self.key, "call_mcp_tool", {
                         "server": "http", "tool": "echo", "arguments": {"value": "HTTP works"},
                     })

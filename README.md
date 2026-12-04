@@ -1,6 +1,6 @@
 # LGAgent
 
-LGAgent 使用 LangGraph 执行多轮对话、本地函数和 MCP 工具调用，并通过 LiteLLM 接入不同厂商的模型。MCP 工具按需发现，详细定义随对话历史传递。
+LGAgent 使用 LangGraph 执行多轮对话、本地函数和 MCP 工具调用，并通过 LiteLLM 接入不同厂商的模型。Agent 按需浏览 MCP 工具概述，再加载选中工具的详细定义，详情随对话历史传递。
 
 ## 本地运行
 
@@ -75,18 +75,25 @@ async def main():
             print(event.model_dump_json())
 ```
 
-`MCPTools` 构造时只校验配置。HTTP 使用 `url` 和可选 `headers`；本地 stdio 使用 `command`、`args` 和可选 `env`、`cwd`。这些连接配置仅供运行时使用。`name` 在 Agent 内唯一，`description` 用作初始能力简介。`timeout_seconds` 默认 30 秒，`catalog_ttl_seconds` 默认 300 秒，`discovery_limit` 默认 20。
+`MCPTools` 构造时只校验配置。HTTP 使用 `url` 和可选 `headers`；本地 stdio 使用 `command`、`args` 和可选 `env`、`cwd`。这些连接配置仅供运行时使用。`name` 在 Agent 内唯一，`description` 用作初始能力简介。`timeout_seconds` 默认 30 秒，`catalog_ttl_seconds` 默认 300 秒，`discovery_limit` 默认 20，仅限制工具概述的每页数量。
 
-模型 API 始终接收本地函数及两个固定 MCP 入口：
+模型 API 始终接收本地函数及三个固定 MCP 入口：
 
-- `discover_mcp_tools(server, query="", limit=20, offset=0)`：按名称、描述匹配工具，返回完整参数 Schema；空查询按名称浏览。`offset` 为从 0 开始的结果位置，实际每页数量受该 Server 的 `discovery_limit` 限制。
-- `call_mcp_tool(server, tool, arguments)`：使用 Server 原始工具名执行已发现的工具，并在运行时校验参数。
+- `discover_mcp_tools(server, query="", limit=20, offset=0)`：按名称、描述匹配工具，只返回 `name`、`description` 概述，不含输入、输出 Schema；没有描述时返回空字符串。空查询按名称浏览，`offset` 为从 0 开始的结果位置，实际每页数量受该 Server 的 `discovery_limit` 限制。
+- `load_mcp_tools(server, tools)`：按原始工具名列表精确读取完整定义，返回 `name`、可选 `description`、`inputSchema` 和可选 `outputSchema`。一次返回全部选中工具，不接受 `limit`、`offset`，不返回 `has_more`、`next_offset`，也不受 `discovery_limit` 截断。
+- `call_mcp_tool(server, tool, arguments)`：使用 Server 原始工具名执行当前会话已加载详情的工具，并在运行时校验参数。
 
-发现结果包含 `has_more` 和 `next_offset`。需要更多工具时，保持 `server`、`query` 不变，将返回的 `next_offset` 作为下一次请求的 `offset`；例如前两页分别传入 `offset=0` 和 `offset=20`。到达末页、没有匹配结果或 offset 超出结果范围时，返回 `has_more=false`、`next_offset=null`。工具描述会引导模型按需续取；更换查询或目录发生变化时应从 `offset=0` 重新开始。分页复用目录缓存，适用于翻页期间目录保持稳定的情况。
+Agent 首次使用一个 Server 时，先获取工具概述并选择当前任务需要的工具，再调用 `load_mcp_tools` 加载详情，最后按 `inputSchema` 构造参数执行。例如选中搜索和读取工具后，可一次调用 `load_mcp_tools(server="docs", tools=["search_documents", "read_document"])`。概述读取不会使工具变为可调用；已知工具名时可以直接加载详情，同一会话后续调用可以复用已加载定义。
 
-内置 system prompt 只包含配置中的 Server 名称、简介和使用规则。**工具详情保存为发现工具的结果，随对话历史发送给模型。** 每次请求重新组装 prompt，配置和模板不变时内容相同；发现和执行不会改变 API `tools` 列表。
+只有概述发现结果包含 `has_more` 和 `next_offset`。需要更多概述时，保持 `server`、`query` 不变，将返回的 `next_offset` 作为下一次请求的 `offset`；例如前两页分别传入 `offset=0` 和 `offset=20`。到达末页、没有匹配结果或 offset 超出结果范围时，返回 `has_more=false`、`next_offset=null`。工具描述会引导模型按需续取；更换查询或目录发生变化时应从 `offset=0` 重新开始。分页复用目录缓存，适用于翻页期间目录保持稳定的情况。
 
-Runner 持有 `MCPManager`。工具目录按 Server 配置缓存，首次使用时通过 `tools/list` 完整分页获取；过期或收到目录变化通知后刷新。连接和已发现定义按 `(user_id, session_id)` 隔离，跨该会话的多个 `run` 复用。发现结果保存成功后才标记为已发现；定义变化时要求重新发现，防止使用过期参数执行。新建 Runner 后需要重新发现；历史压缩应保留有效工具定义。
+详情加载要求 `tools` 是非空字符串列表，重复名称按首次出现顺序去重，结果保持该顺序。任一名称不存在时，整体返回 `tool_not_found` 和 `missing_tools`，本次不提交加载状态。重复加载仍返回完整定义，方便模型重新获取上下文中的参数说明。
+
+内置 system prompt 只包含配置中的 Server 名称、简介和使用规则。**工具概述和选中工具的详情分别保存为对应工具的结果，随对话历史发送给模型。** 每次请求重新组装 prompt，配置和模板不变时内容相同；发现、加载和执行不会改变 API `tools` 列表。
+
+Runner 持有 `MCPManager`。完整工具目录按 Server 配置缓存，概述发现和详情加载共用这份缓存。首次使用时通过 `tools/list` 完整分页获取；过期或收到目录变化通知后刷新。这里的远端 cursor 分页属于运行时内部目录刷新，Agent 无需对详情分页读取。此优化减少进入模型上下文的 Schema，远端目录仍按现有方式获取。
+
+连接和已加载定义按 `(user_id, session_id)` 隔离，跨该会话的多个 `run` 复用。详情结果保存成功后才提交加载状态；保存失败时，选中工具不会因此变为可调用。未加载时执行返回 `tool_not_loaded`；定义变化时清除对应状态并返回 `tool_definition_changed`，要求使用 `load_mcp_tools` 重新加载，防止使用过期参数执行。新建 Runner 后需要重新加载；历史压缩应保留有效工具定义，或通过详情接口重新获取。
 
 使用 `async with Runner(...)` 或 `await runner.aclose()` 统一关闭资源：先停止并等待在途运行，再关闭 MCP 连接和 Runner 创建的内存会话服务。显式注入的会话服务由调用方关闭。
 
@@ -98,7 +105,7 @@ MCP 工具结果保留 `content`、`structuredContent`、`isError` 等 JSON 字�
 python example/mcp_agent.py
 ```
 
-`tests/test_mcp.py` 覆盖固定 prompt/tools、跨轮发现复用、目录分页和刷新、参数校验、多 Server 路由、会话隔离，以及真实 SDK 的 stdio 和本地 ASGI Streamable HTTP 调用，无需模型 API key。
+`tests/test_mcp.py` 覆盖固定 prompt/tools、概述分页、详情批量加载与跨轮复用、缺失工具和保存失败、目录刷新、参数校验、多 Server 路由、会话隔离，以及真实 SDK 的 stdio 和本地 ASGI Streamable HTTP 调用，无需模型 API key。
 
 ## 事件规范
 
@@ -116,7 +123,7 @@ python example/mcp_agent.py
 
 ## 自定义 Agent
 
-`example/timestamp_agent.py` 展示如何注册获取当前 Unix 秒级时间戳的工具，并把会话持久化到 PostgreSQL。默认免密连接本机 `127.0.0.1:5432`，用户名和数据库名均为 `postgres`；可通过 `DATABASE_URL` 环境变量覆盖。准备好根目录的 `config.local.toml`，并按下方“会话服务”说明初始化数据库表后，在项目根目录运行：
+`example/timestamp_agent.py` 展示如何注册获取当前 Unix 秒级时间戳的工具，并把会话持久化到 PostgreSQL。数据库连接读取根目录 `database.local.toml` 的 `url`，也可通过优先级更高的 `DATABASE_URL` 环境变量覆盖。准备好模型配置 `config.local.toml` 和数据库配置，并按下方“会话服务”说明初始化数据库表后，在项目根目录运行：
 
 ```powershell
 python -m pip install -e ".[postgres]"
@@ -197,6 +204,20 @@ PostgreSQL 使用可选依赖：
 python -m pip install -e ".[postgres]"
 ```
 
+首次使用时，在项目根目录复制数据库配置模板，再填写自己的连接地址：
+
+```powershell
+Copy-Item database.example.toml database.local.toml
+```
+
+```toml
+url = "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres"
+# 指定测试库后启用真实数据库集成测试；数据库需提前创建。
+# test_url = "postgresql+asyncpg://postgres@127.0.0.1:5432/lgagent_test"
+```
+
+`database.local.toml` 已加入 `.gitignore`，本地连接信息不纳入提交；仓库只提交 `database.example.toml`。`url` 用于运行示例，`test_url` 用于集成测试，未填写 `test_url` 时不会因配置了运行数据库而自动启用数据库测试。可通过 `DatabaseConfig.from_file()` 读取文件，也可以传入其他配置路径。连接地址使用 `SecretStr` 保存，配置对象的文本和 JSON 输出会隐藏明文地址。
+
 部署时由**一个初始化进程**创建表，再启动 worker。完整建表 SQL 集中放在 [`sql/postgresql/001_init.sql`](sql/postgresql/001_init.sql)，执行方式与重新生成方法见 [`sql/postgresql/README.md`](sql/postgresql/README.md)。当前项目按初始化方式维护表结构；worker 不自动运行 DDL。
 
 首版使用两张表。`session_events.author` 是非空的 `TEXT` 列，保存事件关联的 Agent 名称，JSON `payload` 中也包含 `author` 字段。同一会话内不同 Agent 的事件仍统一按 `seq` 排序。也可以通过下面的 `initialize()` 示例初始化，与执行 SQL 脚本任选一种；该方法只创建缺失的表，不更新已有表结构：
@@ -204,10 +225,12 @@ python -m pip install -e ".[postgres]"
 ```python
 import asyncio
 import os
+from lgagent import DatabaseConfig
 from lgagent.utils.session.postgres import PostgresSessionService
 
 async def initialize():
-    service = PostgresSessionService(os.environ["DATABASE_URL"])
+    database_url = os.environ.get("DATABASE_URL") or DatabaseConfig.from_file().url.get_secret_value()
+    service = PostgresSessionService(database_url)
     try:
         await service.initialize()
     finally:
@@ -216,7 +239,7 @@ async def initialize():
 asyncio.run(initialize())
 ```
 
-`DATABASE_URL` 使用 `postgresql+asyncpg://用户:密码@主机:5432/数据库`。运行时沿用显式注入：
+数据库地址使用 `postgresql+asyncpg://用户:密码@主机:5432/数据库`，免密连接可以省略 `:密码`。运行时沿用显式注入：
 
 ```python
 service = PostgresSessionService(database_url, pool_size=5, max_overflow=0, pool_timeout=10)
@@ -237,4 +260,4 @@ finally:
 
 恢复时，已保存的完整工具请求若缺少结果，会先补同 `tool_call_id` 的 `{"error": "execution_outcome_unknown", ...}` 通知，表示工具可能已执行而结果未保存，再进入正常模型流程。旧请求不会被程序直接重放，已保存结果会保留，半截 `partial` 调用不会执行。Prompt 要求模型说明未知结果并询问用户；用户可用普通消息要求重新执行，模型生成的新调用沿用常规工具流程。这是 Prompt 约定，不是执行器级的绝对重试保证。
 
-运行 `python -m unittest discover -s tests -v`，模型响应使用模拟，无需 API key。真实 PostgreSQL 测试默认跳过。取得专用测试库后，安装 `.[postgres]` 并设置 `LGAGENT_TEST_POSTGRES_URL`，再运行相同命令；URL 使用 `postgresql+asyncpg://...`。数据库账号需要创建 schema 的权限，每项测试创建并清理自己的随机 schema。可设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，让测试导入 LiteLLM 时直接使用本地模型信息。
+运行 `python -m unittest discover -s tests -v`，模型响应使用模拟，无需 API key。真实 PostgreSQL 测试从 `LGAGENT_TEST_POSTGRES_URL` 环境变量读取连接；未设置时，读取项目根目录 `database.local.toml` 的 `test_url`。两者均未配置时跳过真实数据库测试。安装 `.[postgres]` 并配置测试连接后，运行相同命令即可；数据库账号需要创建 schema 的权限，每项测试创建并清理自己的随机 schema。可设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，让测试导入 LiteLLM 时直接使用本地模型信息。

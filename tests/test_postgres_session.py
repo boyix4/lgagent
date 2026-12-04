@@ -2,6 +2,7 @@ import asyncio
 from datetime import timedelta
 import importlib.util
 import os
+from pathlib import Path
 from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 from uuid import uuid4
@@ -9,7 +10,7 @@ from uuid import uuid4
 from test_session import SessionServiceContract
 from test_runner import chunk, completed, model_reply
 
-from lgagent import Agent, Runner, RunnerConfig
+from lgagent import Agent, DatabaseConfig, Runner, RunnerConfig
 from lgagent.utils.events import AgentEvent, AssistantContent, ToolCall, ToolContent, UserContent
 
 
@@ -18,6 +19,11 @@ HAS_POSTGRES = (
     and importlib.util.find_spec("asyncpg") is not None
 )
 DATABASE_URL = os.environ.get("LGAGENT_TEST_POSTGRES_URL")
+database_config_path = Path(__file__).resolve().parents[1] / "database.local.toml"
+if not DATABASE_URL and database_config_path.is_file():
+    test_url = DatabaseConfig.from_file(database_config_path).test_url
+    if test_url is not None:
+        DATABASE_URL = test_url.get_secret_value()
 
 if HAS_POSTGRES:
     from sqlalchemy import func, select
@@ -48,7 +54,7 @@ class PostgresSchemaTests(TestCase):
 
 
 @skipUnless(HAS_POSTGRES and DATABASE_URL,
-            "Requires an explicitly provided LGAGENT_TEST_POSTGRES_URL; real PostgreSQL tests deferred")
+            "Set LGAGENT_TEST_POSTGRES_URL or test_url in database.local.toml for real PostgreSQL tests")
 class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # Every test owns only its randomly named schema in the supplied test DB.

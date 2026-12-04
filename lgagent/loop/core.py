@@ -11,7 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from ..agent import Agent
-from ..tool.mcp import MCPManager, SessionKey
+from ..tool.mcp import MCP_TOOL_NAMES, MCPManager, SessionKey
 from ..utils.config import RunnerConfig
 from ..utils.events import (
     AgentEvent, AssistantContent, ToolCall, ToolContent, UserContent, pending_tool_calls,
@@ -230,7 +230,7 @@ class AgentLoop:
                 try:
                     if not isinstance(call.arguments, dict):
                         raise ValueError("Tool arguments must be a JSON object")
-                    if self._agent.mcp_tools and call.name in ("discover_mcp_tools", "call_mcp_tool"):
+                    if self._agent.mcp_tools and call.name in MCP_TOOL_NAMES:
                         value = await runtime.context["mcp"].execute(
                             runtime.context["session_key"], call.name, deepcopy(call.arguments),
                         )
@@ -249,10 +249,10 @@ class AgentLoop:
                 content=ToolContent(**call.model_dump(), result=result),
             ))
             if (
-                self._agent.mcp_tools and call.name == "discover_mcp_tools"
-                and isinstance(result, dict) and "tools" in result
+                self._agent.mcp_tools and call.name == "load_mcp_tools"
+                and isinstance(result, dict) and "error" not in result and "tools" in result
             ):
-                runtime.context["mcp"].remember(runtime.context["session_key"], result)
+                runtime.context["mcp"].remember_loaded(runtime.context["session_key"], result)
             events.append(event)
             runtime.stream_writer(event)
         return {"events": events}

@@ -4,7 +4,7 @@ import asyncio
 import os
 from time import time
 
-from lgagent import Agent, Runner, RunnerConfig
+from lgagent import Agent, DatabaseConfig, Runner, RunnerConfig
 from lgagent.utils.session.postgres import PostgresSessionService
 
 
@@ -23,9 +23,8 @@ async def main() -> None:
         ),
         tools=[get_current_timestamp],
     )
-    service = PostgresSessionService(os.environ.get(
-        "DATABASE_URL", "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres",
-    ))
+    database_url = os.environ.get("DATABASE_URL") or DatabaseConfig.from_file().url.get_secret_value()
+    service = PostgresSessionService(database_url)
     try:
         async with Runner(agent, config=RunnerConfig.from_file(), session_service=service) as runner:
             async for event in runner.run("timestamp-demo", "现在的 Unix 时间戳是多少？"):

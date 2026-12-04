@@ -1,4 +1,4 @@
-"""Discover a local MCP tool, then reuse it in the next conversation turn."""
+"""Browse local MCP summaries, load selected definitions, then reuse them next turn."""
 
 import asyncio
 from pathlib import Path

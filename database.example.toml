@@ -1,0 +1,6 @@
+# 复制为 database.local.toml 后填写本地连接；本地文件已加入 Git 忽略规则。
+# 运行示例使用的 PostgreSQL 连接，格式为 postgresql+asyncpg://用户:密码@主机:端口/数据库。
+url = "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres"
+
+# 配置 test_url 后启用真实数据库集成测试；测试会创建并清理独立的随机 schema。
+# test_url = "postgresql+asyncpg://postgres@127.0.0.1:5432/lgagent_test"
