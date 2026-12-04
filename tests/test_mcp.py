@@ -18,7 +18,7 @@ from mcp.shared.exceptions import McpError
 from mcp.types import CallToolResult, ErrorData, ListToolsResult, TextContent, Tool
 
 from lgagent import Agent, InMemorySessionService, MCPTools, Runner, RunnerConfig, ToolContent
-from lgagent.mcp import MCPManager
+from lgagent.tool.mcp import MCPManager
 from test_runner import completed, model_reply
 
 
@@ -169,7 +169,7 @@ class MCPTests(IsolatedAsyncioTestCase):
         result = await self.manager.execute(self.key, "discover_mcp_tools", {"server": "docs"})
         self.manager.remember(self.key, result)
         self.fake.tools[0] = self.fake.tools[0].model_copy(update={"description": "New definition"})
-        with patch("lgagent.mcp.monotonic", return_value=monotonic() + 301):
+        with patch("lgagent.tool.mcp.monotonic", return_value=monotonic() + 301):
             result = await self.manager.execute(self.key, "call_mcp_tool", {
                 "server": "docs", "tool": "echo", "arguments": {"value": "one"},
             })

@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from ..agent import Agent
 from ..loop import AgentLoop
-from ..mcp import MCPManager
+from ..tool.mcp import MCPManager
 from ..utils.config import RunnerConfig
 from ..utils.events import (
     AgentEvent, AssistantContent, RoundStatus, ToolContent, UserContent, pending_tool_calls,

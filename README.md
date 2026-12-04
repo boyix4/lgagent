@@ -45,7 +45,7 @@ extra_body = { thinking = { type = "disabled" } }
 | Agent | `lgagent/agent/` | 保存 name、description、instruction、本地同步 Python 函数和 MCP Server 配置。本地工具根据函数签名、类型注解和文档字符串生成定义，接受关键字参数并返回可序列化为 JSON 的值。 |
 | Loop | `lgagent/loop/` | LangGraph 根据会话事件调用模型和执行新生成的工具请求。模型节点聚合增量，工具节点逐条返回结果。 |
 
-公共事件、配置与会话服务位于 `lgagent/utils/`。MCP 配置与运行时位于 `lgagent/mcp.py`。
+公共事件、配置与会话服务位于 `lgagent/utils/`。工具接入代码集中在 `lgagent/tool/`，其中 MCP 配置与运行时位于 `lgagent/tool/mcp.py`。
 
 ## MCP 工具与渐进式发现
 

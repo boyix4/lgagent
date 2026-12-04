@@ -11,7 +11,7 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
 from ..agent import Agent
-from ..mcp import MCPManager, SessionKey
+from ..tool.mcp import MCPManager, SessionKey
 from ..utils.config import RunnerConfig
 from ..utils.events import (
     AgentEvent, AssistantContent, ToolCall, ToolContent, UserContent, pending_tool_calls,

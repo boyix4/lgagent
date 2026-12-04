@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable
 
-from ..mcp import MCPTools
+from ..tool.mcp import MCPTools
 
 
 TOOL_INSTRUCTION = "Use the registered functions when needed through the API's tool calls."
