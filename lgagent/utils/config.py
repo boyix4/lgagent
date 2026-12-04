@@ -9,22 +9,19 @@ class DatabaseConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     url: SecretStr
-    test_url: SecretStr | None = None
 
-    @field_validator("url", "test_url")
+    @field_validator("url")
     @classmethod
-    def check_database_url(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is None:
-            return None
+    def check_database_url(cls, value: SecretStr) -> SecretStr:
         url = value.get_secret_value().strip()
         if not url.startswith("postgresql+asyncpg://"):
             raise ValueError("Use a postgresql+asyncpg database URL")
         return SecretStr(url)
 
     @classmethod
-    def from_file(cls, path: str | Path = "database.local.toml") -> "DatabaseConfig":
+    def from_file(cls, path: str | Path = "config.local.toml") -> "DatabaseConfig":
         with Path(path).open("rb") as file:
-            return cls.model_validate(tomllib.load(file))
+            return cls.model_validate(tomllib.load(file).get("database", {}))
 
 
 class ModelConfig(BaseModel):
@@ -68,6 +65,7 @@ class RunnerConfig(BaseModel):
 
     llm: ModelConfig
     loop: LoopConfig = Field(default_factory=LoopConfig)
+    database: DatabaseConfig | None = None
 
     @classmethod
     def from_file(cls, path: str | Path = "config.local.toml") -> "RunnerConfig":

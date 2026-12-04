@@ -123,7 +123,7 @@ python example/mcp_agent.py
 
 ## 自定义 Agent
 
-`example/timestamp_agent.py` 展示如何注册获取当前 Unix 秒级时间戳的工具，并把会话持久化到 PostgreSQL。数据库连接读取根目录 `database.local.toml` 的 `url`，也可通过优先级更高的 `DATABASE_URL` 环境变量覆盖。准备好模型配置 `config.local.toml` 和数据库配置，并按下方“会话服务”说明初始化数据库表后，在项目根目录运行：
+`example/timestamp_agent.py` 展示如何注册获取当前 Unix 秒级时间戳的工具，并把会话持久化到 PostgreSQL。数据库连接读取根目录 `config.local.toml` 中的 `[database].url`，也可通过优先级更高的 `DATABASE_URL` 环境变量覆盖。准备好配置文件，并按下方“会话服务”说明初始化数据库表后，在项目根目录运行：
 
 ```powershell
 python -m pip install -e ".[postgres]"
@@ -204,19 +204,14 @@ PostgreSQL 使用可选依赖：
 python -m pip install -e ".[postgres]"
 ```
 
-首次使用时，在项目根目录复制数据库配置模板，再填写自己的连接地址：
-
-```powershell
-Copy-Item database.example.toml database.local.toml
-```
+数据库连接与模型配置共用项目根目录的 `config.local.toml`。在已有文件中添加或修改以下配置：
 
 ```toml
+[database]
 url = "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres"
-# 指定测试库后启用真实数据库集成测试；数据库需提前创建。
-# test_url = "postgresql+asyncpg://postgres@127.0.0.1:5432/lgagent_test"
 ```
 
-`database.local.toml` 已加入 `.gitignore`，本地连接信息不纳入提交；仓库只提交 `database.example.toml`。`url` 用于运行示例，`test_url` 用于集成测试，未填写 `test_url` 时不会因配置了运行数据库而自动启用数据库测试。可通过 `DatabaseConfig.from_file()` 读取文件，也可以传入其他配置路径。连接地址使用 `SecretStr` 保存，配置对象的文本和 JSON 输出会隐藏明文地址。
+运行示例和数据库集成测试共用这个 `url`。`config.local.toml` 已加入 `.gitignore`，本地模型和数据库连接信息不纳入提交；仓库只提交 `config.example.toml`。`[database]` 是可选配置，使用内存会话时可省略整个块；配置了它也不会自动改变 Runner 的默认会话服务，PostgreSQL 仍由调用方显式注入。`RunnerConfig.from_file()` 读取完整配置，`DatabaseConfig.from_file()` 只读取和校验 `[database]`，不依赖模型配置；两者都可以传入其他配置路径。连接地址使用 `SecretStr` 保存，配置对象的文本和 JSON 输出会隐藏明文地址。
 
 部署时由**一个初始化进程**创建表，再启动 worker。完整建表 SQL 集中放在 [`sql/postgresql/001_init.sql`](sql/postgresql/001_init.sql)，执行方式与重新生成方法见 [`sql/postgresql/README.md`](sql/postgresql/README.md)。当前项目按初始化方式维护表结构；worker 不自动运行 DDL。
 
@@ -260,4 +255,4 @@ finally:
 
 恢复时，已保存的完整工具请求若缺少结果，会先补同 `tool_call_id` 的 `{"error": "execution_outcome_unknown", ...}` 通知，表示工具可能已执行而结果未保存，再进入正常模型流程。旧请求不会被程序直接重放，已保存结果会保留，半截 `partial` 调用不会执行。Prompt 要求模型说明未知结果并询问用户；用户可用普通消息要求重新执行，模型生成的新调用沿用常规工具流程。这是 Prompt 约定，不是执行器级的绝对重试保证。
 
-运行 `python -m unittest discover -s tests -v`，模型响应使用模拟，无需 API key。真实 PostgreSQL 测试从 `LGAGENT_TEST_POSTGRES_URL` 环境变量读取连接；未设置时，读取项目根目录 `database.local.toml` 的 `test_url`。两者均未配置时跳过真实数据库测试。安装 `.[postgres]` 并配置测试连接后，运行相同命令即可；数据库账号需要创建 schema 的权限，每项测试创建并清理自己的随机 schema。可设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，让测试导入 LiteLLM 时直接使用本地模型信息。
+运行 `python -m unittest discover -s tests -v`，模型响应使用模拟，无需 API key。真实 PostgreSQL 测试从 `LGAGENT_TEST_POSTGRES_URL` 环境变量读取连接；未设置时，读取项目根目录 `config.local.toml` 的 `[database].url`，与运行示例共用同一配置。两者均未配置时跳过真实数据库测试。安装 `.[postgres]` 并配置数据库连接后，运行相同命令即可；数据库账号需要创建 schema 的权限，每项测试创建并清理自己的随机 schema。可设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，让测试导入 LiteLLM 时直接使用本地模型信息。

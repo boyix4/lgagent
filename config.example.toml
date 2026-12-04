@@ -8,3 +8,7 @@ json_mode = false
 
 [loop]
 recursion_limit = 50
+
+# PostgreSQL 示例和集成测试共用此连接；使用内存会话时可省略整个 [database] 块。
+[database]
+url = "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres"
