@@ -4,6 +4,7 @@ from importlib.util import find_spec
 import json
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 from time import monotonic
 from unittest import IsolatedAsyncioTestCase, SkipTest
 from unittest.mock import AsyncMock, patch
@@ -344,6 +345,66 @@ class MCPTests(IsolatedAsyncioTestCase):
                 self.assertNotIn(self.key, runner.mcp._loaded)
                 self.assertEqual(self.fake.call_calls, [])
         await service.aclose()
+
+    async def test_mixed_tools_share_dispatch_and_commit_mcp_details_after_save(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+
+        def local_details() -> dict:
+            """Return local data with a shape similar to an MCP load result."""
+            return {"server": "local", "tools": []}
+
+        runner = Runner(
+            Agent(name="assistant", tools=[local_details, self.server]),
+            RunnerConfig(llm={"model": "test/model"}), workspace=directory.name,
+        )
+        self.addAsyncCleanup(runner.aclose)
+        append = runner.session_service.append_events
+        loaded_during_save = []
+
+        async def save(session_id, events, **kwargs):
+            loading = any(
+                isinstance(event.content, ToolContent) and event.content.name == "load_mcp_tools"
+                for event in events
+            )
+            if loading:
+                loaded_during_save.append(self.key in runner.mcp._loaded)
+            await append(session_id, events, **kwargs)
+            if loading:
+                loaded_during_save.append(self.key in runner.mcp._loaded)
+
+        calls = [
+            ("local", "local_details", "{}"),
+            ("find", "discover_mcp_tools", '{"server":"docs"}'),
+            ("load", "load_mcp_tools", '{"server":"docs","tools":["echo"]}'),
+            ("write", "write_file", json.dumps({
+                "path": "run.py", "content": "print('SCRIPT_OUTPUT')\n",
+            })),
+            ("script", "run_python_script", '{"path":"run.py"}'),
+            ("remote", "call_mcp_tool", '{"server":"docs","tool":"echo","arguments":{"value":"one"}}'),
+        ]
+        with (
+            patch.object(runner.mcp, "_session", AsyncMock(return_value=self.fake)),
+            patch.object(runner.session_service, "append_events", side_effect=save),
+            patch("litellm.acompletion", side_effect=[
+                model_reply(calls=calls), model_reply(text="done"),
+                model_reply(calls=[calls[-1]]), model_reply(text="Load details first"),
+            ]) as model,
+        ):
+            events = await completed(runner.run("main", "Use all tools", user_id="alice"))
+            other = await completed(runner.run("main", "Call remote", user_id="bob"))
+
+        results = [event.content for event in events if isinstance(event.content, ToolContent)]
+        self.assertEqual([result.tool_call_id for result in results], [call[0] for call in calls])
+        self.assertEqual(results[0].result, {"server": "local", "tools": []})
+        self.assertEqual(results[4].result["stdout"].strip(), "SCRIPT_OUTPUT")
+        self.assertEqual(results[5].result["structuredContent"]["value"], "one")
+        self.assertEqual(loaded_during_save, [False, False])
+        self.assertEqual(set(runner.mcp._loaded), {self.key})
+        self.assertEqual(self.fake.call_calls, [("echo", {"value": "one"})])
+        self.assertEqual(other[1].content.result["error"], "tool_not_loaded")
+        for request in model.call_args_list:
+            self.assertEqual(request.kwargs["tools"], runner.tool_schemas)
 
     async def test_shutdown_waits_for_started_mcp_call_and_saves_its_result(self):
         service = InMemorySessionService()

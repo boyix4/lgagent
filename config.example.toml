@@ -9,6 +9,16 @@ json_mode = false
 [loop]
 recursion_limit = 50
 
+# 文件写入和全文编辑上限，默认 1 MiB；分页读取仍为每页 64 KiB。
+[files]
+max_file_bytes = 1048576
+
+# 本地 Python 脚本使用当前解释器，在 Runner 配置的 workspace 中执行。
+# 仅在 Runner 设置 workspace 时启用，不依赖 Docker。
+[scripts]
+timeout_seconds = 60
+max_output_bytes = 65536
+
 # PostgreSQL 示例和集成测试共用此连接；使用内存会话时可省略整个 [database] 块。
 [database]
 url = "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres"

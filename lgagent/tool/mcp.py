@@ -5,6 +5,7 @@ from collections.abc import Callable, Iterable
 from contextlib import AsyncExitStack
 from copy import deepcopy
 from datetime import timedelta
+from functools import partial
 from http import HTTPStatus
 import re
 from time import monotonic
@@ -12,8 +13,10 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from ..utils.context import RunContext, SessionKey
+from ..utils.events import AgentEvent, ToolContent
+from .core import Tool
 
-SessionKey = tuple[str | None, str]  # (user_id, session_id)
 
 MCP_TOOL_SCHEMAS = (
     {
@@ -86,7 +89,6 @@ MCP_TOOL_SCHEMAS = (
         },
     },
 )
-MCP_TOOL_NAMES = frozenset(schema["function"]["name"] for schema in MCP_TOOL_SCHEMAS)
 
 
 class MCPTools(BaseModel):
@@ -198,6 +200,30 @@ class MCPManager:
         self._versions = {name: 0 for name in self._servers}
         self._loaded: dict[SessionKey, dict[tuple[str, str], dict[str, Any]]] = {}
         self._closed = False
+
+    def tools(self) -> tuple[Tool, ...]:
+        """Bind the fixed entry points and commit loaded definitions after saving."""
+        async def invoke(
+            context: RunContext, arguments: dict[str, Any], *, name: str,
+        ) -> Any:
+            return await self.execute(context["session_key"], name, arguments)
+
+        def after_publish(context: RunContext, event: AgentEvent) -> None:
+            assert isinstance(event.content, ToolContent)
+            result = event.content.result
+            if isinstance(result, dict) and "error" not in result and "tools" in result:
+                self.remember_loaded(context["session_key"], result)
+
+        return tuple(
+            Tool(
+                schema=deepcopy(schema),
+                invoke=partial(invoke, name=schema["function"]["name"]),
+                after_publish=(
+                    after_publish if schema["function"]["name"] == "load_mcp_tools" else None
+                ),
+            )
+            for schema in MCP_TOOL_SCHEMAS
+        )
 
     def _invalidate(self, server: str) -> None:
         self._catalogs.pop(server, None)

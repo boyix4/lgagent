@@ -1,16 +1,24 @@
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import aclosing
+from copy import deepcopy
+from pathlib import Path
 from uuid import uuid4
 
 from ..agent import Agent
 from ..loop import AgentLoop
+from ..skill import discover_skills
+from ..tool.core import Tool
+from ..tool.files import file_tools
 from ..tool.mcp import MCPManager
+from ..tool.script import python_tool
 from ..utils.config import RunnerConfig
+from ..utils.context import RunContext, SessionKey
 from ..utils.events import (
     AgentEvent, AssistantContent, RoundStatus, ToolContent, UserContent, pending_tool_calls,
 )
 from ..utils.session import BaseSessionService, InMemorySessionService
+from ..utils.workspace import Workspace
 
 
 class Runner:
@@ -19,18 +27,48 @@ class Runner:
         agent: Agent,
         config: RunnerConfig | None = None,
         session_service: BaseSessionService | None = None,
+        *,
+        workspace: str | Path | None = None,
     ) -> None:
         self.agent = agent
         self.config = config if config is not None else RunnerConfig.from_file()
+        if agent.skills_dir is not None and workspace is None:
+            raise ValueError("skills_dir requires workspace")
+        self.workspace = (
+            Workspace(workspace, max_file_bytes=self.config.files.max_file_bytes)
+            if workspace is not None else None
+        )
+        self.skills = (
+            discover_skills(self.workspace, agent.skills_dir)
+            if agent.skills_dir is not None else ()
+        )
+        self.mcp = MCPManager(self.agent.mcp_tools.values())
+        tools = list(self.agent.tools.values())
+        if self.agent.mcp_tools:
+            tools.extend(self.mcp.tools())
+        if self.workspace is not None:
+            tools.extend(Tool.from_function(tool) for tool in file_tools(self.workspace).values())
+            tools.append(python_tool(self.workspace, self.config.scripts))
+        self._tools: dict[str, Tool] = {}
+        for tool in tools:
+            if tool.name in self._tools:
+                raise ValueError(f"Tool name conflict: {tool.name!r}")
+            self._tools[tool.name] = tool
         self.session_service = (
             session_service if session_service is not None else InMemorySessionService()
         )
         self._owns_session_service = session_service is None
-        self._loop = AgentLoop(self.agent, self.config)
-        self._active: dict[tuple[str | None, str], asyncio.Event] = {}
-        self.mcp = MCPManager(self.agent.mcp_tools.values())
+        self._loop = AgentLoop(
+            self.agent, self.config, self._tools,
+            workspace_enabled=self.workspace is not None, skills=self.skills,
+        )
+        self._active: dict[SessionKey, asyncio.Event] = {}
         self._tasks: set[asyncio.Task[None]] = set()
         self._closed = False
+
+    @property
+    def tool_schemas(self) -> list[dict]:
+        return deepcopy([tool.schema for tool in self._tools.values()])
 
     async def __aenter__(self) -> "Runner":
         if self._closed:
@@ -165,8 +203,9 @@ class Runner:
                             history.append(message)
 
                         async with aclosing(self._loop.stream(
-                            history, cancelled=cancelled, publish=publish,
-                            mcp=self.mcp, session_key=key,
+                            history, context=RunContext(
+                                cancelled=cancelled, session_key=key, publish=publish,
+                            ),
                         )) as events:
                             async for event in events:
                                 queue.put_nowait(event)

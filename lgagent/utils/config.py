@@ -60,11 +60,26 @@ class LoopConfig(BaseModel):
     recursion_limit: int = Field(default=50, ge=2)
 
 
+class ScriptConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
+    max_output_bytes: int = Field(default=65536, gt=0, strict=True)
+
+
+class FileConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    max_file_bytes: int = Field(default=1048576, gt=0, strict=True)
+
+
 class RunnerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     llm: ModelConfig
     loop: LoopConfig = Field(default_factory=LoopConfig)
+    scripts: ScriptConfig = Field(default_factory=ScriptConfig)
+    files: FileConfig = Field(default_factory=FileConfig)
     database: DatabaseConfig | None = None
 
     @classmethod

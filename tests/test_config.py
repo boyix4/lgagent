@@ -4,7 +4,38 @@ from unittest import TestCase
 
 from pydantic import ValidationError
 
-from lgagent import DatabaseConfig, RunnerConfig
+from lgagent import Agent, DatabaseConfig, FileConfig, Runner, RunnerConfig, ScriptConfig
+
+
+class WorkspaceConfigTests(TestCase):
+    def test_file_limits_are_optional_and_validated(self):
+        config = RunnerConfig(llm={"model": "test/model"})
+        self.assertEqual(config.files, FileConfig(max_file_bytes=1048576))
+        for value in (0, -1, True, "1024"):
+            with self.subTest(value=value), self.assertRaises(ValidationError):
+                FileConfig(max_file_bytes=value)
+        with TemporaryDirectory() as directory:
+            runner = Runner(Agent(name="assistant"), config.model_copy(update={"files": FileConfig(max_file_bytes=8)}),
+                            workspace=directory)
+            self.assertEqual(runner.workspace.max_file_bytes, 8)
+
+    def test_script_settings_are_optional_and_validated(self):
+        config = RunnerConfig(llm={"model": "test/model"})
+        self.assertEqual(config.scripts, ScriptConfig(timeout_seconds=60, max_output_bytes=65536))
+        for options in ({"timeout_seconds": 0}, {"timeout_seconds": float("inf")},
+                        {"max_output_bytes": 0}, {"max_output_bytes": True}, {"unexpected": 1}):
+            with self.subTest(options=options), self.assertRaises(ValidationError):
+                ScriptConfig(**options)
+
+    def test_skill_configuration_does_not_read_files_and_requires_workspace(self):
+        config = RunnerConfig(llm={"model": "test/model"})
+        agent = Agent(name="assistant", skills_dir="not-created-yet")
+        self.assertEqual(agent.skills_dir, Path("not-created-yet"))
+        with self.assertRaisesRegex(ValueError, "requires workspace"):
+            Runner(agent, config)
+        for path in ("", " \t", 1):
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                Agent(name="assistant", skills_dir=path)
 
 
 class DatabaseConfigTests(TestCase):
