@@ -9,6 +9,7 @@ import re
 from typing import Any
 
 from langchain_core.utils.function_calling import convert_to_openai_tool
+from pydantic import validate_call
 
 from ..utils.context import RunContext
 from ..utils.events import AgentEvent
@@ -45,8 +46,9 @@ class Tool:
         function: Callable[..., Any],
         *,
         after_publish: Callable[[RunContext, AgentEvent], Awaitable[None] | None] | None = None,
+        validate_arguments: bool = True,
     ) -> "Tool":
-        """Run a synchronous tool off the event loop, preserving its public schema."""
+        """Run a synchronous tool off the event loop with strict argument validation."""
         if not isfunction(function) or iscoroutinefunction(function) or isasyncgenfunction(function):
             raise TypeError("Tools must be synchronous Python functions or Tool objects")
         if any(
@@ -55,7 +57,9 @@ class Tool:
         ):
             raise TypeError(f"Tool {function.__name__!r} must accept keyword arguments")
 
+        validated_function = validate_call(config={"strict": True})(function) if validate_arguments else function
+
         async def invoke(_context: RunContext, arguments: dict[str, Any]) -> Any:
-            return await asyncio.to_thread(function, **arguments)
+            return await asyncio.to_thread(validated_function, **arguments)
 
         return cls(convert_to_openai_tool(function), invoke, after_publish)

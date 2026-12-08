@@ -47,7 +47,11 @@ class Runner:
         if self.agent.mcp_tools:
             tools.extend(self.mcp.tools())
         if self.workspace is not None:
-            tools.extend(Tool.from_function(tool) for tool in file_tools(self.workspace).values())
+            # file_tools already applies strict validation.
+            tools.extend(
+                Tool.from_function(tool, validate_arguments=False)
+                for tool in file_tools(self.workspace).values()
+            )
             tools.append(python_tool(self.workspace, self.config.scripts))
         self._tools: dict[str, Tool] = {}
         for tool in tools:

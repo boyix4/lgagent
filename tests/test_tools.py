@@ -56,6 +56,29 @@ class ToolTests(IsolatedAsyncioTestCase):
         for request in model.call_args_list:
             self.assertEqual(request.kwargs["tools"], runner.tool_schemas)
 
+    async def test_plain_function_rejects_invalid_arguments_before_execution(self):
+        executed = []
+
+        def remember(number: int) -> int:
+            """Record a number."""
+            executed.append(number)
+            return number
+
+        runner = Runner(Agent(name="assistant", tools=[remember]), self.config)
+        self.addAsyncCleanup(runner.aclose)
+        with patch("litellm.acompletion", side_effect=[
+            model_reply(calls=[("invalid", "remember", '{"number":"3"}')]),
+            model_reply(calls=[("retry", "remember", '{"number":3}')]),
+            model_reply(text="done"),
+        ]) as model:
+            events = await completed(runner.run("main", "Run"))
+
+        self.assertEqual(executed, [3])
+        self.assertEqual(events[3].content.result, 3)
+        error = json.loads(model.call_args_list[1].kwargs["messages"][-1]["content"])["error"]
+        self.assertIn("number", error)
+        self.assertIn("valid integer", error)
+
     async def test_sync_callback_can_bind_extra_user_parameters(self):
         from functools import partial
 
