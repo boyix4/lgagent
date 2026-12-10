@@ -1,6 +1,8 @@
 import asyncio
 import json
 from pathlib import Path
+import shlex
+import sys
 from tempfile import TemporaryDirectory
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import patch
@@ -10,7 +12,8 @@ from lgagent.utils.workspace import Workspace
 from test_runner import completed, model_reply
 
 
-TOOL_NAMES = ["list_directory", "read_file", "write_file", "edit_file", "run_python_script"]
+TOOL_NAMES = ["list_directory", "read_file", "write_file", "edit_file", "bash"]
+PYTHON = shlex.quote(Path(sys.executable).as_posix())
 
 
 class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
@@ -19,7 +22,10 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.workspace = Workspace(self.root)
-        self.config = RunnerConfig(llm={"model": "test/model"})
+        self.config = RunnerConfig(llm={"model": "test/model"}, sandbox={"allow_host_execution": True})
+        probe = patch("lgagent.tool.bash.run_bubblewrap", return_value=None)
+        probe.start()
+        self.addCleanup(probe.stop)
 
     async def test_tool_registration_depends_only_on_workspace(self):
         agent = Agent(name="assistant")
@@ -48,6 +54,26 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(ValueError, "conflict"):
             Runner(Agent(name="assistant", tools=[read_file]), self.config, workspace=self.root)
 
+    async def test_bash_description_identifies_mode_before_first_tool_call(self):
+        agent = Agent(name="assistant")
+        remote_config = RunnerConfig(
+            llm=self.config.llm,
+            sandbox={"remote": {"url": "https://sandbox.example.com"}},
+        )
+        local_runner = Runner(agent, self.config, workspace=self.root)
+        remote_runner = Runner(agent, remote_config, workspace=self.root)
+        self.addAsyncCleanup(local_runner.aclose)
+        self.addAsyncCleanup(remote_runner.aclose)
+
+        for runner, mode in ((local_runner, "local"), (remote_runner, "remote")):
+            with self.subTest(mode=mode):
+                with patch("litellm.acompletion", return_value=model_reply(text="Ready")) as model:
+                    await completed(runner.run("mode", "Hello"))
+                model.assert_awaited_once()
+                functions = (schema["function"] for schema in model.call_args.kwargs["tools"])
+                bash = next(function for function in functions if function["name"] == "bash")
+                self.assertIn(f"configured for {mode} execution", bash["description"])
+
     async def test_shared_agent_keeps_file_and_script_tools_bound_to_each_runner(self):
         agent = Agent(name="assistant")
         runners = []
@@ -63,7 +89,7 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
                 ("write", "write_file", json.dumps({
                     "path": "run.py", "content": f"from pathlib import Path\nPath('result.txt').write_text({text!r})\n",
                 })),
-                ("run", "run_python_script", '{"path":"run.py"}'),
+                ("run", "bash", json.dumps({"command": f"{PYTHON} run.py"})),
                 ("read", "read_file", '{"path":"result.txt"}'),
             ]
             with patch("litellm.acompletion", side_effect=[
@@ -91,7 +117,7 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
             ("read-2", "read_file", {"path": skill_path, "offset": 2}),
             ("reference", "read_file", {"path": "skills/report/references/forms.md"}),
             ("write", "write_file", {"path": "generated/report.py", "content": "print('SCRIPT_OUTPUT')\n"}),
-            ("execute", "run_python_script", {"path": "generated/report.py"}),
+            ("execute", "bash", {"command": f"{PYTHON} generated/report.py"}),
             ("edit", "edit_file", {"path": skill_path, "old_text": "# BODY_SENTINEL", "new_text": "# UPDATED_BODY",
                                    "expected_version": self.workspace.read_file(skill_path)["version"]}),
         ]
@@ -114,8 +140,10 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
         self.assertEqual(results[4].result["stdout"].strip(), "SCRIPT_OUTPUT")
         self.assertIn("UPDATED_BODY", self.workspace.read_file(skill_path)["content"])
         history = await runner.session_service.get_events("demo")
-        self.assertEqual([event.role for event in history].count("tool"), len(calls))
-        self.assertTrue(all(event.author == "assistant" for event in history))
+        self.assertEqual([event.author for event in history if event.role == "tool"],
+                         [name for _, name, _ in calls])
+        self.assertEqual([event.author for event in history if event.role == "user"], ["user"])
+        self.assertTrue(all(event.author == "assistant" for event in history if event.role == "assistant"))
 
     async def test_new_skills_and_scripts_use_generic_tools_without_reinitializing(self):
         runner = Runner(Agent(name="assistant"), self.config, workspace=self.root)
@@ -123,7 +151,7 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
         calls = [
             ("skill", "write_file", {"path": "skills/new-skill/SKILL.md", "content": "---\nname: new-skill\ndescription: New skill\n---\nBody\n"}),
             ("python", "write_file", {"path": "generated.py", "content": "from pathlib import Path\nPath('artifact.txt').write_text('created')\n"}),
-            ("execute", "run_python_script", {"path": "generated.py"}),
+            ("execute", "bash", {"command": f"{PYTHON} generated.py"}),
         ]
         responses = [model_reply(calls=[(call_id, name, json.dumps(arguments))]) for call_id, name, arguments in calls]
         with patch("litellm.acompletion", side_effect=[*responses, model_reply(text="done")]) as model:
@@ -147,7 +175,9 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
             return await append(session_id, events, **kwargs)
 
         with patch.object(runner.session_service, "append_events", side_effect=save), patch(
-            "litellm.acompletion", return_value=model_reply(calls=[("script", "run_python_script", '{"path":"run.py"}')]),
+            "litellm.acompletion", return_value=model_reply(calls=[
+                ("script", "bash", json.dumps({"command": f"{PYTHON} run.py"})),
+            ]),
         ):
             with self.assertRaisesRegex(OSError, "request save failed"):
                 await completed(runner.run("request", "Run"))
@@ -160,7 +190,7 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
             ("skill", "read_file", {"path": "skills/report/SKILL.md"}),
             ("reference", "read_file", {"path": "skills/report/references/format.md"}),
             ("write", "write_file", {"path": "report.py", "content": "from pathlib import Path\nPath('report.md').write_text('# Report', encoding='utf-8')\n"}),
-            ("run", "run_python_script", {"path": "report.py"}),
+            ("run", "bash", {"command": f"{PYTHON} report.py", "inputs": ["report.py"], "outputs": ["report.md"]}),
         ]
         responses = [model_reply(calls=[(call_id, name, json.dumps(arguments))]) for call_id, name, arguments in calls]
         with patch("litellm.acompletion", side_effect=[*responses, model_reply(text="已生成报告")]), patch("example.skill_agent.print") as output:
@@ -180,7 +210,9 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
             return await append(session_id, events, **kwargs)
 
         with patch.object(runner.session_service, "append_events", side_effect=save), patch(
-            "litellm.acompletion", return_value=model_reply(calls=[("script", "run_python_script", '{"path":"run.py"}')]),
+            "litellm.acompletion", return_value=model_reply(calls=[
+                ("script", "bash", json.dumps({"command": f"{PYTHON} run.py"})),
+            ]),
         ):
             with self.assertRaisesRegex(OSError, "result save failed"):
                 await completed(runner.run("result", "Run"))
@@ -196,7 +228,9 @@ class WorkspaceRunnerTests(IsolatedAsyncioTestCase):
         self.addAsyncCleanup(service.aclose)
         runner = Runner(Agent(name="assistant"), self.config, service, workspace=self.root)
         self.addAsyncCleanup(runner.aclose)
-        with patch("litellm.acompletion", return_value=model_reply(calls=[("wait", "run_python_script", '{"path":"wait.py"}')])) as model:
+        with patch("litellm.acompletion", return_value=model_reply(calls=[
+            ("wait", "bash", json.dumps({"command": f"{PYTHON} wait.py"})),
+        ])) as model:
             running = asyncio.create_task(completed(runner.run("close", "Run")))
             try:
                 async with asyncio.timeout(5):

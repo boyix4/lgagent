@@ -6,7 +6,7 @@ from pathlib import Path
 import stat
 from tempfile import NamedTemporaryFile
 from threading import Lock, RLock
-from typing import Annotated, Iterator, TextIO
+from typing import Annotated, BinaryIO, Iterator, TextIO
 from weakref import WeakValueDictionary
 
 from pydantic import Field
@@ -108,15 +108,16 @@ class Workspace:
         return target
 
     @contextmanager
-    def open_text(self, path: str | Path) -> Iterator[TextIO]:
-        """Open checked UTF-8 text; detect metadata changes while reading, without locking external writers."""
+    def _open_file(self, path: str | Path, *, binary: bool) -> Iterator[BinaryIO | TextIO]:
         with _file_lock(self.resolve(path)):
             target = self.resolve(path)
             before = target.lstat()
             if not stat.S_ISREG(before.st_mode):
                 raise WorkspaceError("invalid_file", "A regular file is required")
             flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-            with os.fdopen(os.open(target, flags), "r", encoding="utf-8", newline="") as source:
+            mode = "rb" if binary else "r"
+            options = {} if binary else {"encoding": "utf-8", "newline": ""}
+            with os.fdopen(os.open(target, flags), mode, **options) as source:
                 if self.resolve(path) != target or not os.path.samestat(before, os.fstat(source.fileno())):
                     raise WorkspaceError("path_changed", "File changed while being opened")
                 try:
@@ -126,6 +127,17 @@ class Workspace:
                     self._check_version(self.resolve(path), _version(before))
                 except UnicodeError as error:
                     raise WorkspaceError("unsupported_file_type", "File is not UTF-8 text") from error
+
+    def open_text(self, path: str | Path):
+        return self._open_file(path, binary=False)
+
+    def read_bytes(self, path: str, *, limit: int) -> bytes:
+        """Read a checked regular file without exceeding the caller's transfer budget."""
+        with self._open_file(path, binary=True) as source:
+            data = source.read(limit + 1)
+        if len(data) > limit:
+            raise WorkspaceError("content_too_large", "Input exceeds the file transfer limit")
+        return data
 
     def list_directory(self, path: str = ".", offset: Offset = 0, limit: Limit = 100) -> dict:
         """List one workspace directory by name. Use next_offset to continue without following links."""
@@ -181,21 +193,26 @@ class Workspace:
             "version": version,
         }
 
+    def file_version(self, path: str | Path) -> str | None:
+        target = self.resolve(path)
+        try:
+            info = target.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode) or getattr(info, "st_file_attributes", 0) & REPARSE_POINT:
+            raise WorkspaceError("invalid_file", "A regular file is required")
+        return _version(info)
+
     def _check_version(self, target: Path, expected_version: str | None) -> None:
         if expected_version is None:
             raise WorkspaceError("file_not_read", "Read the file and pass its version as expected_version")
-        try:
-            current = _version(target.stat())
-        except FileNotFoundError:
-            current = None
-        if current != expected_version:
+        if self.file_version(target.relative_to(self.root)) != expected_version:
             raise WorkspaceError("file_changed", "File changed; read it again before modifying it")
 
     def _write(
-        self, path: str, content: str, overwrite: bool, expected_version: str | None,
+        self, path: str, data: bytes, overwrite: bool, expected_version: str | None,
     ) -> dict:
         target = self.resolve(path)
-        data = content.encode("utf-8")
         if len(data) > self.max_file_bytes:
             raise WorkspaceError("content_too_large", "Content exceeds the file write limit")
         replace_existing = overwrite and target.exists()
@@ -233,7 +250,12 @@ class Workspace:
     ) -> dict:
         """Write bounded UTF-8 text. Existing files require overwrite=true and expected_version from read_file."""
         with _file_lock(self.resolve(path)):
-            return self._write(path, content, overwrite, expected_version)
+            return self._write(path, content.encode("utf-8"), overwrite, expected_version)
+
+    def write_artifact(self, path: str, data: bytes, *, expected_version: str | None) -> dict:
+        """Import a remote artifact, preserving files changed since dispatch."""
+        with _file_lock(self.resolve(path)):
+            return self._write(path, data, expected_version is not None, expected_version)
 
     def edit_file(
         self, path: str, old_text: Annotated[str, Field(min_length=1)], new_text: str,
@@ -253,5 +275,5 @@ class Workspace:
             start = content.find(old_text)
             if not old_text or start < 0 or content.find(old_text, start + 1) >= 0:
                 raise WorkspaceError("edit_not_unique", "old_text must occur exactly once")
-            return self._write(path, content[:start] + new_text + content[start + len(old_text):],
-                               True, expected_version)
+            updated = content[:start] + new_text + content[start + len(old_text):]
+            return self._write(path, updated.encode("utf-8"), True, expected_version)

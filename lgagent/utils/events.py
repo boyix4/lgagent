@@ -56,13 +56,22 @@ RoundStatus = Literal["running", "completed", "cancelled", "failed"]
 
 
 class AgentEvent(EventModel):
-    # The agent receiving a user input or producing an assistant/tool output.
+    # The sender of the event: user, agent, or tool.
     author: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
     role: Literal["user", "tool", "assistant"]
     content: UserContent | ToolContent | AssistantContent
     partial: bool = False
     round_id: str | None = None
     status: Literal["cancelled", "failed"] | None = None
+
+    @classmethod
+    def from_tool_result(
+        cls, call: ToolCall, result: JsonValue, *, round_id: str | None = None,
+    ) -> "AgentEvent":
+        return cls(
+            author=call.name.strip() or "<unknown tool>", role="tool", round_id=round_id,
+            content=ToolContent(**call.model_dump(), result=result),
+        )
 
     @field_validator("content", mode="before")
     @classmethod
@@ -79,15 +88,15 @@ class AgentEvent(EventModel):
 
 
 def pending_tool_calls(events: list[AgentEvent]) -> tuple[ToolCall, ...]:
-    results: set[tuple[str, str]] = set()
+    results: set[tuple[str | None, str, str]] = set()
     for event in reversed(events):
         if event.partial:
             continue
         if isinstance(event.content, ToolContent):
-            results.add((event.author, event.content.tool_call_id))
+            results.add((event.round_id, event.content.tool_call_id, event.content.name))
         elif isinstance(event.content, AssistantContent):
             return tuple(call for call in event.content.tool_call
-                         if (event.author, call.tool_call_id) not in results)
+                         if (event.round_id, call.tool_call_id, call.name) not in results)
         else:
             break
     return ()

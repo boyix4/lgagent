@@ -8,14 +8,14 @@ from uuid import uuid4
 from ..agent import Agent
 from ..loop import AgentLoop
 from ..skill import discover_skills
+from ..tool.bash import bash_tool
 from ..tool.core import Tool
 from ..tool.files import file_tools
 from ..tool.mcp import MCPManager
-from ..tool.script import python_tool
 from ..utils.config import RunnerConfig
 from ..utils.context import RunContext, SessionKey
 from ..utils.events import (
-    AgentEvent, AssistantContent, RoundStatus, ToolContent, UserContent, pending_tool_calls,
+    AgentEvent, AssistantContent, RoundStatus, UserContent, pending_tool_calls,
 )
 from ..utils.session import BaseSessionService, InMemorySessionService
 from ..utils.workspace import Workspace
@@ -52,7 +52,7 @@ class Runner:
                 Tool.from_function(tool, validate_arguments=False)
                 for tool in file_tools(self.workspace).values()
             )
-            tools.append(python_tool(self.workspace, self.config.scripts))
+            tools.append(bash_tool(self.workspace, self.config.bash, self.config.sandbox))
         self._tools: dict[str, Tool] = {}
         for tool in tools:
             if tool.name in self._tools:
@@ -111,11 +111,9 @@ class Runner:
         if self._closed:
             raise RuntimeError("Runner is closed")
         if isinstance(message, str):
-            message = AgentEvent(author=self.agent.name, role="user", content=UserContent(text=message))
+            message = AgentEvent(author="user", role="user", content=UserContent(text=message))
         if message is not None and (message.role != "user" or message.partial):
             raise ValueError("Runner.run accepts a complete user event as its input message")
-        if message is not None and message.author != self.agent.name:
-            raise ValueError("Input event author must match the runner's agent name")
 
         cancelled = asyncio.Event()
         queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
@@ -192,17 +190,18 @@ class Runner:
                         if missing:
                             request = next(event for event in reversed(history)
                                            if not event.partial and event.role == "assistant")
-                            recovered = [AgentEvent(
-                                author=request.author, role="tool", round_id=request.round_id,
-                                content=ToolContent(**call.model_dump(), result={
+                            recovered = [AgentEvent.from_tool_result(
+                                call, {
                                     "error": "execution_outcome_unknown",
                                     "message": "The tool may have executed, but its result was not saved.",
-                                }),
+                                }, round_id=request.round_id,
                             ) for call in missing]
                             await service.append_events(session_id, recovered, user_id=user_id)
                             history.extend(recovered)
                         if message is not None:
-                            message = message.model_copy(update={"round_id": round_id}, deep=True)
+                            message = message.model_copy(
+                                update={"author": "user", "round_id": round_id}, deep=True,
+                            )
                             await service.append_events(session_id, [message], user_id=user_id)
                             history.append(message)
 

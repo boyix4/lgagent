@@ -51,25 +51,62 @@ extra_body = { thinking = { type = "disabled" } }
 
 每轮运行的取消信号、会话标识和事件发布函数统一放在 `utils/context.py` 的 `RunContext` 中，由 Runner 创建，模型节点和工具入口共享。普通函数的适配器用 `_context` 表明它无需使用这些运行信息，用户函数只接收模型传入的业务参数。
 
-## 工作目录与文件工具
+## 工作目录与工具
 
-通过 `Runner(agent, config=config, workspace="D:/agent-workspace")` 配置一个已存在的工作目录。Runner 初始化时固定它的实际路径，不修改宿主 cwd；未配置 workspace 时不提供新增文件或 Python 脚本工具。文件目录由同一 Runner 的会话共享，需要独立文件范围时使用独立 Runner 和目录。
+通过 `Runner(agent, config=config, workspace="D:/agent-workspace")` 或 `python -m lgagent --workspace D:/agent-workspace` 指定一个已存在的任务目录。Runner 固定工作目录的实际路径。配置工作目录后提供文件工具和 Bash。需要让不同会话使用独立文件范围时，为它们分配独立 Runner 和目录。
 
 `runner.tool_schemas` 返回发送给模型的完整工具定义快照，Agent 本身的工具配置不被修改。工作目录配置后固定启用五个工具，与是否配置 skills_dir、目录是否为空无关。
 
-所有内置文件操作都接受工作目录相对路径，每次检查目标与新建文件的父目录，拒绝越界、绝对路径和符号链接。Windows 额外拒绝特殊设备路径及 reparse point（包括 junction）；Linux 按原生路径语义处理文件名，冒号和反斜杠等不会被当作 Windows 路径。技能文件与其他工作区文件使用相同的读写规则，不需要单独开启写权限。脚本使用宿主权限，入口校验与 cwd 设置不构成运行环境隔离；自定义函数和 MCP 服务也不自动受此文件访问层约束。
+内置文件工具采用工作区相对路径，每次检查目标和父目录，拒绝越界、绝对路径和符号链接。Windows 还拒绝特殊设备路径和 reparse point，例如 junction。Linux 按原生文件名规则处理冒号和反斜杠等字符。技能文件也采用这些规则。
 
 - `list_directory(path=".", offset=0, limit=100)`：按名称浏览直接条目，不跟随链接。
 - `read_file(path, offset=0, limit=200, expected_version=None)`：UTF-8 文本读取，offset 为从 0 开始的行号，返回 `version`。按 `next_offset` 续读时携带 `expected_version=version`，可检测分页期间的文件变化。
 - `write_file(path, content, overwrite=False, expected_version=None)`：创建父目录并写入文本；覆盖已有文件需设置 `overwrite=True` 并携带之前读取的 `version`。
 - `edit_file(path, old_text, new_text, expected_version=version)`：要求版本一致，原片段非空且恰好出现一次才修改。
-- `run_python_script(path, args=[])`：运行工作目录内现有普通 `.py` 文件，不要求技能配置或注册，可立即执行刚生成的脚本。使用当前 Python 解释器和依赖环境，参数原样传递，cwd 固定为 workspace。
+- `bash(command, inputs=[], outputs=[])` 从工作区运行 Bash 命令。远端执行使用输入和产物列表来传输文件。
 
 目录或文件每页最多请求 1000 条/行，文本单次返回最多 64 KiB。跳过的行同样接受文本与单行大小检查。写入内容、全文编辑的原文件及结果默认最多 1 MiB，通过 `[files].max_file_bytes` 调整；分页读取不受这一全文大小限制。写入和修改返回路径、字节数及新版本，不重复回传全文。
 
 `version` 根据文件身份、大小和纳秒级修改时间生成，POSIX 还包括状态变更时间；它是元数据标记，不是内容哈希。版本不符返回 `file_changed`，应重新读取并根据当前内容决定修改；覆盖已有文件未提供版本返回 `file_not_read`。同一进程内的 Workspace 实例按文件共享锁，覆盖使用同目录临时文件再替换，并在替换前复核版本。外部编辑器不受这把锁约束，最后一次校验与替换之间仍有竞争窗口，这不是操作系统级文件事务。
 
-本地脚本返回真实退出码、stdout、stderr 和 truncated；默认最多运行 60 秒，合计保存 65536 字节输出，超限后继续排空管道。可用 `[scripts]` 的 timeout_seconds、max_output_bytes 调整。取消、超时和关闭 Runner 会终止受管理进程树并回收进程，保留已捕获输出；已产生的文件不回滚，也不自动重试脚本。
+### Bash 执行后端
+
+Bash 在首次实际调用时选择执行后端。聊天和文件操作可以独立使用。返回值包含 `backend`、退出码、stdout、stderr、状态和截断标记。每次调用启动新的 shell。默认命令超时 60 秒，两个输出流合计最多保留 64 KiB，可通过 `[bash]` 调整。终止调用时保留已捕获输出并回收受管理的进程或请求销毁远端沙箱。命令发送后无法确认结果时返回 `execution_outcome_unknown`，并将原调用保留在历史中。
+
+| 条件 | 执行方式 |
+| --- | --- |
+| 配置 `[sandbox.remote]` | 调用 OpenSandbox，执行失败时保留这个后端的结果。 |
+| 未配置远端，Linux 或 WSL2 内的 Bubblewrap 预检通过 | 启动断网的进程沙箱，开放已选工作区和只读的系统运行时。需要 `bwrap`、`libseccomp.so.2` 和允许创建用户命名空间的系统。在 WSL2 中从 Linux 环境启动 LGAgent。 |
+| 没有可用沙箱，可信配置设置 `allow_host_execution = true` | 以当前账户权限运行宿主 Bash。原生 Windows 可安装 Git Bash，或通过 `[sandbox].bash_path` 指定可信的 Bash 绝对路径。 |
+| 没有可用沙箱或宿主授权 | Bash 返回 `sandbox_unavailable`，文件和聊天工具继续可用。 |
+
+本地命令使用工作区内的文件。将任务文件放在工作区，运行配置和密钥放在工作区外。宿主执行可以访问当前账户有权访问的文件和服务。宿主执行默认关闭。Python 和其他工具按执行环境中的 PATH 查找。
+
+#### OpenSandbox 单机 Docker
+
+通过 `python -m pip install -e ".[sandbox]"` 安装客户端。用 [OpenSandbox 快速入门](https://github.com/opensandbox-group/OpenSandbox/blob/main/docs/getting-started/index.md) 的 Docker 示例配置启动服务，启用管理 API 密钥与以下运行时选项。 [OpenSandbox 服务配置](https://github.com/opensandbox-group/OpenSandbox/blob/main/server/configuration.md)
+
+- `[runtime]` 使用 `type = "docker"` 和 `execd_run_as_init = true`。
+- `[docker]` 使用桥接网络，保持 `no_new_privileges = true`，并将 `EXECD_INIT_AUTH = "true"` 加入 `sandbox_env`。LGAgent 为每个沙箱创建单独的执行端点令牌，并在提交命令前检查初始化鉴权。
+- `[egress]` 配置与服务版本匹配的镜像，使用 `mode = "dns+nft"` 执行出站规则。
+- 从 LGAgent 所在机器应能访问管理 API 及服务返回的执行端点。单机直连端点应在受控网络内发布。使用 HTTPS 时，管理 API 和执行端点均须提供 HTTPS。
+
+使用包含 Bash、Python 和常用 Linux 文件工具的可信镜像。服务需要支持原生 argv 执行、进程 UID 和命令超时。
+
+```toml
+[sandbox.remote]
+url = "http://sandbox.internal:8080"
+image = "python:3.12-slim"
+# api_key = "你的 OpenSandbox 服务密钥"
+```
+
+每次远端调用创建一个临时沙箱。远端 Bash 使用非特权用户，默认阻止对外网络访问。调用结束后销毁沙箱，失联时由有效期回收。只有声明的普通文件参与传输，输入和输出分别合计受 `[files].max_file_bytes` 限制。命令成功后回传指定产物，遇到本地版本变化时报告冲突并保留现有文件。
+
+```text
+bash("python report.py", inputs=["report.py", "data.csv"], outputs=["report.md"])
+```
+
+命令退出后可通过 `read_file("report.md")` 读取回传的 Markdown。二进制产物也可通过工作区保存，后续命令可将它们声明为输入。
 
 ## Skill 目录与渐进式加载
 
@@ -104,7 +141,7 @@ system 只加入固定排序的 name、description、工作目录相对的入口
 python example/skill_agent.py --workspace example/workspace
 ```
 
-示例在指定工作目录补充缺少的演示技能文件，保留已有文件，让模型读取说明、编写 Python 并生成 report.md；运行依赖支持工具调用的模型，不依赖 Docker。也可以用绝对路径设置 `Agent.skills_dir`，Runner 会在扫描前检查它仍处于 workspace 内。
+示例补充工作目录中缺少的演示技能文件。模型读取说明、编写 Python，然后通过可用的 Bash 后端生成 `report.md`。运行需要支持工具调用的模型。也可用绝对路径设置 `Agent.skills_dir`，Runner 会检查该目录位于工作区内。
 
 ## MCP 工具与渐进式发现
 
@@ -168,7 +205,7 @@ python example/mcp_agent.py
 
 ## 事件规范
 
-`AgentEvent` 包含必填的 `author`、`role` 和 `content`，其中 `role` 和 `content` 必须匹配。`author` 记录关联 Agent 的 `name`：用户事件记录接收它的 Agent，助手和工具事件记录执行者；工具函数名保留在 `content.name`。可以用 `model_dump_json()` 序列化事件，或用 `AgentEvent.model_validate_json()` 读回。
+`AgentEvent` 包含必填的 `author`、`role` 和 `content`，其中 `role` 和 `content` 必须匹配。Runner 保存的用户事件使用 `author="user"`，助手事件使用回复的 Agent 名，工具事件使用工具名（也保存在 `content.name`）。模型未提供工具名时，工具事件的 `author` 使用 `<unknown tool>`。可以用 `model_dump_json()` 序列化事件，或用 `AgentEvent.model_validate_json()` 读回。
 
 | `role` | `content` 类型 | 字段 |
 | --- | --- | --- |
@@ -176,7 +213,7 @@ python example/mcp_agent.py
 | `tool` | `ToolContent` | `tool_call_id`、`name`、`arguments`、`result` |
 | `assistant` | `AssistantContent` | `text` 保存模型返回的原始文本，`think` 保存推理内容，`tool_call` 保存工具调用。同一条事件可以同时包含三者。 |
 
-同一条 `tool_call` 事件可以包含多个函数调用。每个工具结果使用对应的 `tool_call_id`，配对时同时检查事件的 `author`。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。默认内存会话随进程退出而丢失。
+同一条 `tool_call` 事件可以包含多个函数调用。工具结果按 `round_id`、`tool_call_id` 和 `content.name` 与调用配对。函数出错、工具未注册或参数无效时，结果为 `{"error": "..."}`，LLM 可以据此继续。默认内存会话随进程退出而丢失。
 
 助手增量带有 `partial=True`，按流中的顺序交付。增量中的工具调用有 `index`，用于拼接同一次模型响应中交错到达的调用片段。完整助手事件和工具结果在保存后以 `partial=False` 交付，工具请求保存成功后才执行。取消或断流时，会话用一条 `partial=True` 的助手事件保存当前响应全部交付的内容，并记录 `round_id` 和 `status`。同一次执行产生的用户输入、助手增量、完整助手消息和工具结果使用相同 `round_id`，显式重试会生成新的标识且不重复保存原用户输入。后续模型请求按助手角色回放中断事件中的文本。
 
@@ -251,7 +288,7 @@ agent = Agent(
 
 Loop 将返回值序列化并读回为 JSON 值后保存；字符串、数字、布尔值、null、数组和对象均可作为结果。返回不可序列化对象、循环引用或 NaN/Infinity 时，保存对应的错误结果。
 
-`name` 是必填的 Agent 标识，会去除首尾空白且不能为空；`description` 简述职责与适用任务，默认为空。它们为后续多 Agent 注册和任务选择提供身份信息，当前尚未实现多 Agent 调度。直接传入 `Runner.run()` 的用户事件，其 `author` 必须与 Runner 的 `agent.name` 一致；传入字符串时由 Runner 自动填写。
+`name` 是必填的 Agent 标识，会去除首尾空白且不能为空；`description` 简述职责与适用任务，默认为空。它们为后续多 Agent 注册和任务选择提供身份信息，当前尚未实现多 Agent 调度。`Runner.run()` 接受字符串或完整的用户事件，并统一以 `author="user"` 保存。
 
 内置英文 Prompt 与组装函数位于 `lgagent/utils/prompt.py`。每次请求模型时，`assemble_prompt()` 按身份、工具使用、工作目录规则、技能概要、MCP 能力目录、异常恢复、JSON 输出的顺序组装内置块，最后添加用户的 `instruction` 块。每个启用块使用 `## {key}` 作为标题，例如 `## identity`、`## workspace`、`## skills`、`## mcp_tools` 和 `## instruction`。身份块始终包含 Agent 名称，未启用的能力、空技能目录、JSON 未启用或 instruction 为空时跳过对应块，块间以空行分隔。系统消息不写入会话历史。
 
@@ -272,7 +309,7 @@ service = InMemorySessionService()
 async with service.locked("demo", user_id="alice"):
     await service.set_round_status("demo", "running", user_id="alice", round_id="a" * 32)
     await service.append_events("demo", [
-        AgentEvent(author="assistant", role="user", content=UserContent(text="你好"), round_id="a" * 32),
+        AgentEvent(author="user", role="user", content=UserContent(text="你好"), round_id="a" * 32),
     ], user_id="alice")
     history = await service.get_events("demo", user_id="alice")
 await service.aclose()
@@ -295,7 +332,7 @@ url = "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres"
 
 部署时由**一个初始化进程**创建表，再启动 worker。完整建表 SQL 集中放在 [`sql/postgresql/001_init.sql`](sql/postgresql/001_init.sql)，执行方式与重新生成方法见 [`sql/postgresql/README.md`](sql/postgresql/README.md)。当前项目按初始化方式维护表结构；worker 不自动运行 DDL。
 
-首版使用两张表。`session_events.author` 是非空的 `TEXT` 列，保存事件关联的 Agent 名称，JSON `payload` 中也包含 `author` 字段。同一会话内不同 Agent 的事件仍统一按 `seq` 排序。也可以通过下面的 `initialize()` 示例初始化，与执行 SQL 脚本任选一种；该方法只创建缺失的表，不更新已有表结构：
+首版使用两张表。`session_events.author` 是非空的 `TEXT` 列，保存事件的 `author`，JSON `payload` 中也包含该字段。同一会话内的事件统一按 `seq` 排序。也可以通过下面的 `initialize()` 示例初始化，与执行 SQL 脚本任选一种；该方法只创建缺失的表，不更新已有表结构：
 
 ```python
 import asyncio
@@ -335,4 +372,8 @@ finally:
 
 恢复时，已保存的完整工具请求若缺少结果，会先补同 `tool_call_id` 的 `{"error": "execution_outcome_unknown", ...}` 通知，表示工具可能已执行而结果未保存，再进入正常模型流程。旧请求不会被程序直接重放，已保存结果会保留，半截 `partial` 调用不会执行。Prompt 要求模型说明未知结果并询问用户；用户可用普通消息要求重新执行，模型生成的新调用沿用常规工具流程。这是 Prompt 约定，不是执行器级的绝对重试保证。
 
-运行 `python -m unittest discover -s tests -v`，模型响应使用模拟，无需 API key。真实 PostgreSQL 测试从 `LGAGENT_TEST_POSTGRES_URL` 环境变量读取连接；未设置时，读取项目根目录 `config.local.toml` 的 `[database].url`，与运行示例共用同一配置。两者均未配置时跳过真实数据库测试。安装 `.[postgres]` 并配置数据库连接后，运行相同命令即可；数据库账号需要创建 schema 的权限，每项测试创建并清理自己的随机 schema。可设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，让测试导入 LiteLLM 时直接使用本地模型信息。
+运行 `python -m unittest discover -s tests -v`。模型响应使用模拟。可设置 `LITELLM_LOCAL_MODEL_COST_MAP=True`，让测试使用本地模型信息。
+
+- 远端 Bash 的替身测试需要 `.[sandbox]`。设置 `LGAGENT_TEST_OPENSANDBOX_URL` 和服务需要的 `LGAGENT_TEST_OPENSANDBOX_API_KEY` 可运行 OpenSandbox 真实集成测试。
+- Bubblewrap 集成测试需要支持该隔离配置的 Linux 或 WSL2。
+- PostgreSQL 集成测试使用 `LGAGENT_TEST_POSTGRES_URL`，或项目配置的 `[database].url`。需要 `.[postgres]` 及创建 schema 的数据库权限。

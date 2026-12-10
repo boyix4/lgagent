@@ -363,6 +363,12 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
             model.assert_awaited_once()
         self.assertEqual(executed, [1])
         history = await self.service.get_events("tools")
+        self.assertEqual((history[0].role, history[0].author), ("user", "user"))
+        async with self.service._engine.connect() as connection:
+            user_row = (await connection.execute(select(
+                SessionEventRow.author, SessionEventRow.payload,
+            ).where(SessionEventRow.seq == 1))).one()
+        self.assertEqual((user_row.author, user_row.payload["author"]), ("user", "user"))
         self.assertEqual([event.content.result for event in history if event.role == "tool"],
                          [1, {"error": "cancelled"}])
         self.assertEqual(await self.service.get_round_status("tools"), "cancelled")

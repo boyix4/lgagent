@@ -2,7 +2,7 @@ from pathlib import Path
 import tomllib
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, SecretStr, field_validator
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, JsonValue, SecretStr, field_validator
 
 
 class DatabaseConfig(BaseModel):
@@ -60,11 +60,41 @@ class LoopConfig(BaseModel):
     recursion_limit: int = Field(default=50, ge=2)
 
 
-class ScriptConfig(BaseModel):
+class BashConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     timeout_seconds: float = Field(default=60, gt=0, allow_inf_nan=False)
     max_output_bytes: int = Field(default=65536, gt=0, strict=True)
+
+
+class RemoteSandboxConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    url: AnyHttpUrl
+    image: str = Field(default="python:3.12-slim", min_length=1, pattern=r"^\S+$")
+    api_key: SecretStr | None = None
+
+    @field_validator("url")
+    @classmethod
+    def check_origin(cls, url: AnyHttpUrl) -> AnyHttpUrl:
+        if url.username or url.password or url.path not in (None, "/") or url.query or url.fragment:
+            raise ValueError("Use the OpenSandbox server origin without credentials, path or query")
+        return url
+
+
+class SandboxConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
+
+    remote: RemoteSandboxConfig | None = None
+    allow_host_execution: bool = Field(default=False, strict=True)
+    bash_path: Path | None = None
+
+    @field_validator("bash_path")
+    @classmethod
+    def check_bash_path(cls, path: Path | None) -> Path | None:
+        if path is not None and not path.is_absolute():
+            raise ValueError("bash_path must be an absolute path")
+        return path
 
 
 class FileConfig(BaseModel):
@@ -78,7 +108,8 @@ class RunnerConfig(BaseModel):
 
     llm: ModelConfig
     loop: LoopConfig = Field(default_factory=LoopConfig)
-    scripts: ScriptConfig = Field(default_factory=ScriptConfig)
+    bash: BashConfig = Field(default_factory=BashConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     files: FileConfig = Field(default_factory=FileConfig)
     database: DatabaseConfig | None = None
 

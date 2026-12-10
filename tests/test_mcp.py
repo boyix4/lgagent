@@ -356,7 +356,8 @@ class MCPTests(IsolatedAsyncioTestCase):
 
         runner = Runner(
             Agent(name="assistant", tools=[local_details, self.server]),
-            RunnerConfig(llm={"model": "test/model"}), workspace=directory.name,
+            RunnerConfig(llm={"model": "test/model"}, sandbox={"allow_host_execution": True}),
+            workspace=directory.name,
         )
         self.addAsyncCleanup(runner.aclose)
         append = runner.session_service.append_events
@@ -378,9 +379,9 @@ class MCPTests(IsolatedAsyncioTestCase):
             ("find", "discover_mcp_tools", '{"server":"docs"}'),
             ("load", "load_mcp_tools", '{"server":"docs","tools":["echo"]}'),
             ("write", "write_file", json.dumps({
-                "path": "run.py", "content": "print('SCRIPT_OUTPUT')\n",
+                "path": "run.sh", "content": "printf 'SCRIPT_OUTPUT\\n'\n",
             })),
-            ("script", "run_python_script", '{"path":"run.py"}'),
+            ("script", "bash", '{"command":"bash run.sh","inputs":["run.sh"]}'),
             ("remote", "call_mcp_tool", '{"server":"docs","tool":"echo","arguments":{"value":"one"}}'),
         ]
         with (

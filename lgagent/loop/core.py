@@ -245,10 +245,7 @@ class AgentLoop:
                         if isinstance(error, WorkspaceError)
                         else {"error": f"{type(error).__name__}: {error}"}
                     )
-            event = await publish(AgentEvent(
-                author=self._agent.name, role="tool",
-                content=ToolContent(**call.model_dump(), result=result),
-            ))
+            event = await publish(AgentEvent.from_tool_result(call, result))
             if tool is not None and tool.after_publish is not None:
                 callback = tool.after_publish(runtime.context, event.model_copy(deep=True))
                 if isawaitable(callback):

@@ -4,7 +4,7 @@ from unittest import TestCase
 
 from pydantic import ValidationError
 
-from lgagent import Agent, DatabaseConfig, FileConfig, Runner, RunnerConfig, ScriptConfig
+from lgagent import Agent, BashConfig, DatabaseConfig, FileConfig, Runner, RunnerConfig, SandboxConfig
 
 
 class WorkspaceConfigTests(TestCase):
@@ -19,13 +19,25 @@ class WorkspaceConfigTests(TestCase):
                             workspace=directory)
             self.assertEqual(runner.workspace.max_file_bytes, 8)
 
-    def test_script_settings_are_optional_and_validated(self):
+    def test_bash_settings_are_optional_and_validated(self):
         config = RunnerConfig(llm={"model": "test/model"})
-        self.assertEqual(config.scripts, ScriptConfig(timeout_seconds=60, max_output_bytes=65536))
+        self.assertEqual(config.bash, BashConfig(timeout_seconds=60, max_output_bytes=65536))
+        self.assertFalse(config.sandbox.allow_host_execution)
         for options in ({"timeout_seconds": 0}, {"timeout_seconds": float("inf")},
                         {"max_output_bytes": 0}, {"max_output_bytes": True}, {"unexpected": 1}):
             with self.subTest(options=options), self.assertRaises(ValidationError):
-                ScriptConfig(**options)
+                BashConfig(**options)
+
+    def test_sandbox_configuration_rejects_unsafe_values_and_hides_key(self):
+        with self.assertRaises(ValidationError):
+            SandboxConfig(allow_host_execution="true")
+        with self.assertRaises(ValidationError):
+            SandboxConfig(bash_path="relative/bash")
+        with self.assertRaises(ValidationError) as failure:
+            SandboxConfig(remote={"url": "https://user:secret@example.com"})
+        self.assertNotIn("secret", str(failure.exception))
+        config = SandboxConfig(remote={"url": "https://example.com", "api_key": "private-key"})
+        self.assertNotIn("private-key", config.model_dump_json())
 
     def test_skill_configuration_does_not_read_files_and_requires_workspace(self):
         config = RunnerConfig(llm={"model": "test/model"})

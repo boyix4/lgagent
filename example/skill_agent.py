@@ -14,8 +14,8 @@ async def main(directory: Path, config: RunnerConfig) -> None:
     examples = {
         "skills/report/SKILL.md": (
             "---\nname: report\ndescription: 生成 Markdown 报告时使用\n---\n"
-            "先读取 references/format.md。按要求编写 Python 脚本，再通过 run_python_script 执行，"
-            "将 report.md 保存在工作目录。最后说明生成了哪些文件。\n"
+            "先读取 references/format.md。写入 report.py，使用 bash 调用 python report.py。"
+            "声明 report.py 为输入、report.md 为输出，最后说明生成了哪些文件。\n"
         ),
         "skills/report/references/format.md": "报告包含一级标题、UTC 生成时间和一段内容说明。\n",
     }

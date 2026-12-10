@@ -19,6 +19,7 @@ dependencies = [
 [project.optional-dependencies]
 mcp = ["mcp>=1.30,<2", "jsonschema>=4.26,<5"]
 postgres = ["SQLAlchemy[asyncio]>=2.0,<3", "asyncpg>=0.30,<1"]
+sandbox = ["opensandbox>=1.3,<2"]
 
 [project.scripts]
 lgagent = "lgagent.__main__:main"

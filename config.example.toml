@@ -13,11 +13,21 @@ recursion_limit = 50
 [files]
 max_file_bytes = 1048576
 
-# 本地 Python 脚本使用当前解释器，在 Runner 配置的 workspace 中执行。
-# 仅在 Runner 设置 workspace 时启用，不依赖 Docker。
-[scripts]
+# Bash 的命令执行时限和 stdout、stderr 合计输出上限
+[bash]
 timeout_seconds = 60
 max_output_bytes = 65536
+
+[sandbox]
+allow_host_execution = false
+# 原生 Windows 可以指定已安装的 Git Bash。
+# bash_path = "C:/Program Files/Git/bin/bash.exe"
+
+# 配置远端后，Bash 始终通过 OpenSandbox 服务执行。
+# [sandbox.remote]
+# url = "https://sandbox.example.com"
+# image = "python:3.12-slim"
+# api_key = ""
 
 # PostgreSQL 示例和集成测试共用此连接；使用内存会话时可省略整个 [database] 块。
 [database]

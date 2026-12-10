@@ -70,25 +70,27 @@ class RunnerTests(IsolatedAsyncioTestCase):
         event = AgentEvent(author=" analyst ", role="user", content=UserContent(text="Hello"))
         self.assertEqual(event.author, "analyst")
 
-    async def test_user_event_must_target_the_runners_agent(self):
+    async def test_explicit_user_event_is_saved_with_user_author(self):
         runner = Runner(Agent(name="assistant"), self.config)
-        message = AgentEvent(author="other", role="user", content=UserContent(text="Hello"))
-        with patch("litellm.acompletion") as model:
-            with self.assertRaisesRegex(ValueError, "author must match"):
-                await completed(runner.run("wrong-agent", message))
-            model.assert_not_awaited()
-        self.assertEqual(await runner.session_service.get_events("wrong-agent"), [])
+        message = AgentEvent(author="assistant", role="user", content=UserContent(text="Hello"))
+        with patch("litellm.acompletion", return_value=model_reply(text="Hi")):
+            await completed(runner.run("explicit-user", message))
+        saved, reply = await runner.session_service.get_events("explicit-user")
+        self.assertEqual((saved.role, saved.author, saved.content), ("user", "user", message.content))
+        self.assertEqual(saved.round_id, reply.round_id)
+        self.assertEqual(message.author, "assistant")
 
-    def test_tool_results_are_paired_with_the_event_author(self):
+    def test_tool_results_are_paired_by_round_call_id_and_tool_name(self):
         call = ToolCall(tool_call_id="shared", name="add_numbers", arguments={"a": 2, "b": 3})
         history = [
-            AgentEvent(author="first", role="assistant", content=AssistantContent(tool_call=(call,))),
-            AgentEvent(author="second", role="tool", content=ToolContent(**call.model_dump(), result=5)),
+            AgentEvent(author="first", role="assistant", content=AssistantContent(tool_call=(call,)),
+                       round_id="current"),
+            AgentEvent.from_tool_result(call, 5, round_id="other"),
+            AgentEvent.from_tool_result(call.model_copy(update={"name": "different_tool"}), 5,
+                                        round_id="current"),
         ]
         self.assertEqual(pending_tool_calls(history), (call,))
-        history.append(AgentEvent(
-            author="first", role="tool", content=ToolContent(**call.model_dump(), result=5),
-        ))
+        history.append(AgentEvent.from_tool_result(call, 5, round_id="current"))
         self.assertEqual(pending_tool_calls(history), ())
 
     async def test_text_and_reasoning_are_preserved_across_tool_calls(self):
@@ -149,9 +151,11 @@ class RunnerTests(IsolatedAsyncioTestCase):
             events = [event for event in streamed if not event.partial]
 
         self.assertEqual(events[-1].content.text, '{"answer":5}')
-        self.assertTrue(all(event.author == "calculator" for event in streamed))
+        self.assertEqual([event.author for event in events], ["calculator", "add_numbers", "calculator"])
+        self.assertTrue(all(event.author == "calculator" for event in streamed if event.partial))
         history = await runner.session_service.get_events("json")
-        self.assertTrue(all(event.author == "calculator" for event in history))
+        self.assertEqual([event.author for event in history],
+                         ["user", "calculator", "add_numbers", "calculator"])
         for call in completion.call_args_list:
             self.assertEqual(call.kwargs["response_format"], {"type": "json_object"})
             messages = call.kwargs["messages"]
@@ -201,7 +205,7 @@ class RunnerTests(IsolatedAsyncioTestCase):
         ])
         history = await runner.session_service.get_events("followup")
         self.assertEqual([event.author for event in history],
-                         ["assistant", "assistant", "analyst", "analyst"])
+                         ["user", "assistant", "user", "analyst"])
 
     async def test_generic_configuration_routes_tool_calls(self):
         config = RunnerConfig(llm={
@@ -326,9 +330,10 @@ class RunnerTests(IsolatedAsyncioTestCase):
         history = await runner.session_service.get_events("restore")
         tools = [event for event in history if event.role == "tool"]
         self.assertEqual([event.content.tool_call_id for event in tools], ["saved", "missing", "new"])
-        self.assertEqual([event.author for event in tools], ["previous", "previous", "assistant"])
+        self.assertEqual([event.author for event in tools], ["previous", "remember", "remember"])
         self.assertEqual(tools[1].round_id, "old")
         users = [event for event in history if event.role == "user"]
+        self.assertEqual([event.author for event in users], ["previous", "user"])
         self.assertNotEqual(users[-1].round_id, "old")
         self.assertTrue(users[-1].round_id)
 
@@ -357,19 +362,23 @@ class RunnerTests(IsolatedAsyncioTestCase):
                 ("valid", "add_numbers", '{"a":4,"b":2}'),
                 ("invalid", "add_numbers", "[]"),
                 ("missing", "other_tool", "{}"),
+                ("unnamed", "", "{}"),
             ]),
             model_reply(text="6"),
         ]) as completion:
             events = await completed(runner.run("main", "Run tools"))
 
-        self.assertEqual([event.content.tool_call_id for event in events[1:4]],
-                         ["valid", "invalid", "missing"])
+        self.assertEqual([event.content.tool_call_id for event in events[1:5]],
+                         ["valid", "invalid", "missing", "unnamed"])
+        self.assertEqual([event.author for event in events[1:5]],
+                         ["add_numbers", "add_numbers", "other_tool", "<unknown tool>"])
         self.assertEqual(events[1].content.result, 6)
         self.assertIn("JSON object", events[2].content.result["error"])
         self.assertIn("Unknown tool", events[3].content.result["error"])
-        replayed_tools = completion.call_args.kwargs["messages"][-3:]
+        self.assertIn("Unknown tool", events[4].content.result["error"])
+        replayed_tools = completion.call_args.kwargs["messages"][-4:]
         self.assertEqual([message["tool_call_id"] for message in replayed_tools],
-                         ["valid", "invalid", "missing"])
+                         ["valid", "invalid", "missing", "unnamed"])
 
     async def test_live_fragments_and_interleaved_calls_are_saved_in_order(self):
         runner = Runner(Agent(name="assistant", tools=[add_numbers]), self.config)

@@ -1,11 +1,12 @@
 import argparse
 import asyncio
+from pathlib import Path
 import signal
 import sys
 
 from lgagent.agent import Agent
 from lgagent.runner import Runner
-from lgagent.utils import AssistantContent, RunnerConfig
+from lgagent.utils import AssistantContent, RunnerConfig, ToolContent
 
 
 def add_numbers(a: int, b: int) -> int:
@@ -16,10 +17,13 @@ def add_numbers(a: int, b: int) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run a local LangGraph agent chat")
     parser.add_argument("--config", default="config.local.toml")
+    parser.add_argument("--workspace", type=Path, help="Existing directory for the file and Bash tools")
     parser.add_argument("--user-id", help="User identifier for the local chat session")
     args = parser.parse_args()
     if args.user_id is not None and not args.user_id.strip():
         parser.error("--user-id must be non-empty")
+    if args.workspace is not None and not args.workspace.is_dir():
+        parser.error("--workspace must be an existing directory")
 
     try:
         config = RunnerConfig.from_file(args.config)
@@ -35,7 +39,7 @@ def main() -> None:
             instruction="用用户使用的语言回复，需要计算两个整数之和时请调用工具。",
             tools=[add_numbers],
         ),
-        config,
+        config, workspace=args.workspace,
     )
     with asyncio.Runner() as runtime:
         try:
@@ -68,6 +72,13 @@ async def _chat(runner: Runner, user_id: str | None) -> None:
             async for event in runner.run(
                 "cli", None if message == "/retry" else message, user_id=user_id,
             ):
+                if isinstance(event.content, ToolContent) and event.content.name == "bash":
+                    result = event.content.result
+                    if isinstance(result, dict) and result.get("backend") == "host":
+                        if line_open:
+                            print()
+                            line_open = False
+                        print("Bash 已在宿主机执行（无沙箱）。")
                 if not isinstance(event.content, AssistantContent):
                     continue
                 if event.partial and event.content.text:
