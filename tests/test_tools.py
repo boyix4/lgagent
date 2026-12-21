@@ -21,7 +21,7 @@ class ToolTests(IsolatedAsyncioTestCase):
         async def after_publish(context: RunContext, event: AgentEvent):
             history = await runner.session_service.get_events("main", user_id="alice")
             self.assertEqual(history[-1], event)
-            self.assertIs(context["cancelled"], runner._active[("alice", "main")])
+            self.assertIs(context["cancelled"], runner._active[("alice", "main")]["cancelled"])
             observed.append(event.model_copy(deep=True))
             event.content.arguments["number"] = -1
             event.content.result["number"] = -1

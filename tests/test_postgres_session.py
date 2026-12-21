@@ -8,6 +8,7 @@ from unittest import IsolatedAsyncioTestCase, TestCase, skipUnless
 from unittest.mock import patch
 from uuid import uuid4
 
+from test_multi_agent import CollaborationContract
 from test_session import SessionServiceContract
 from test_runner import chunk, completed, model_reply
 
@@ -34,7 +35,7 @@ if HAS_POSTGRES:
     from sqlalchemy.schema import CreateIndex, CreateSchema, CreateTable, DropSchema
 
     from lgagent.utils.session.postgres import (
-        Base, PostgresSessionService, SessionBusyError, SessionEventRow, SessionRow,
+        Base, InboxRow, PostgresSessionService, SessionBusyError, SessionEventRow, SessionRow,
     )
 
 
@@ -45,7 +46,7 @@ class PostgresSchemaTests(TestCase):
         events = str(CreateTable(SessionEventRow.__table__).compile(dialect=dialect()))
         indexes = "\n".join(str(CreateIndex(index).compile(dialect=dialect()))
                             for index in SessionRow.__table__.indexes)
-        self.assertEqual(len(Base.metadata.tables), 2)
+        self.assertEqual(set(Base.metadata.tables), {"sessions", "session_events", "session_inbox"})
         self.assertIn("TIMESTAMP WITH TIME ZONE", session)
         self.assertIn("PRIMARY KEY (session_pk, seq)", events)
         self.assertIn("FOREIGN KEY(session_pk) REFERENCES sessions (id)", events)
@@ -57,7 +58,7 @@ class PostgresSchemaTests(TestCase):
 
 @skipUnless(HAS_POSTGRES and DATABASE_URL,
             "Set LGAGENT_TEST_POSTGRES_URL or [database].url in config.local.toml for real PostgreSQL tests")
-class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
+class PostgresSessionTests(CollaborationContract, SessionServiceContract, IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         # Every test owns only its randomly named schema in the supplied test DB.
         self.schema = "lgagent_test_" + uuid4().hex
@@ -215,6 +216,49 @@ class PostgresSessionTests(SessionServiceContract, IsolatedAsyncioTestCase):
         # A new lock can progress after the failed physical connection is discarded.
         await self.new_service().append_events("main", [original])
         self.assertEqual(await self.service.get_events("main"), [original, original])
+
+    async def test_inbox_rollback_and_reopen(self):
+        key = ("alice", "p")
+        async with self.service.locked("p", user_id="alice"):
+            child = await self.service.create_child(key, "worker")
+        report = AgentEvent(author="worker", role="assistant", round_id="original",
+                            content=AssistantContent(text="result"))
+        await self.service.enqueue(child, report)
+        with patch.object(self.service, "_append", side_effect=OSError("insert failed")):
+            with self.assertRaises(OSError):
+                await self.service.receive(key)
+        await self.service.aclose()
+        peer = self.new_service()
+        self.assertEqual(await peer.get_child(key, "worker"), child)
+        self.assertTrue(await peer.has_reports(key))
+        self.assertEqual(await peer.get_events("p", user_id="alice"), [])
+        self.assertEqual(await peer.receive(key), report)
+        await peer.aclose()
+        reopened = self.new_service()
+        self.assertFalse(await reopened.has_reports(key))
+        self.assertIsNone(await reopened.receive(key))
+        self.assertEqual(await reopened.get_events("p", user_id="alice"), [report])
+        async with reopened._engine.connect() as connection:
+            row = (await connection.execute(select(
+                InboxRow.payload, InboxRow.created_at, InboxRow.consumed_at,
+            ))).one()
+            self.assertEqual(row.payload, report.model_dump(mode="json"))
+            self.assertIsNotNone(row.consumed_at)
+            self.assertGreaterEqual(row.consumed_at, row.created_at)
+
+    async def test_reopen_child_and_parent_with_unfinished_delivery(self):
+        async with self.service.locked("parent"):
+            child = await self.service.create_child((None, "parent"), "worker")
+            report = AgentEvent(author="worker", role="assistant", round_id="child",
+                                content=AssistantContent(text="done"))
+            await self.service.set_round_status("parent", "running", round_id="parent")
+            await self.service.append_events("parent", [report])
+        await self.service.aclose()
+        peer = self.new_service()
+        self.assertEqual(await peer.get_parent(child), (None, "parent"))
+        async with peer.locked("parent"):
+            self.assertEqual(await peer.get_events("parent"), [report])
+            self.assertEqual(await peer.get_round_status("parent"), "failed")
 
     async def test_running_recovery_only_uses_current_round(self):
         cases = [

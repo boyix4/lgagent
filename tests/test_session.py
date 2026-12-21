@@ -8,6 +8,44 @@ from lgagent.utils.session import BaseSessionService, InMemorySessionService
 class SessionServiceContract:
     """Run these same assertions with either backend's self.service fixture."""
 
+    async def test_child_author_and_report_routing(self):
+        parent = ("alice", "p")
+        await self.service.set_round_status("p", "running", user_id="alice", author="lead")
+        child = await self.service.create_child(parent, "worker")
+        await self.service.set_round_status("p", "running", user_id="alice", author="next")
+        with self.assertRaises(ValueError):
+            await self.service.set_round_status(child[1], "running", user_id="alice", author="other")
+        event = AgentEvent(author="worker", role="assistant", round_id="child",
+                           content=AssistantContent(text="report"))
+        with self.assertRaises(ValueError):
+            await self.service.enqueue(("bob", child[1]), event)
+        with self.assertRaises(ValueError):
+            await self.service.enqueue(child, event.model_copy(update={"author": "other"}))
+        await self.service.enqueue(child, event)
+        self.assertFalse(await self.service.has_reports(("bob", "p")))
+        self.assertEqual(await self.service.receive(parent), event)
+        self.assertFalse(await self.service.has_reports(parent))
+
+    async def test_children_have_independent_histories_and_locks(self):
+        with self.assertRaises(ValueError):
+            await self.service.create_child(("missing", "parent"), "worker")
+        for user in (None, "alice"):
+            parent = (user, "parent")
+            async with self.service.locked("parent", user_id=user):
+                child = await self.service.create_child(parent, "worker")
+                self.assertEqual(await self.service.create_child(parent, "worker"), child)
+                self.assertEqual(await self.service.get_child(parent, "worker"), child)
+                self.assertIsNone(await self.service.get_child(("bob", "parent"), "worker"))
+                self.assertEqual(child[0], user)
+                self.assertNotEqual(child, parent)
+                self.assertIsNone(await self.service.get_parent(parent))
+                self.assertEqual(await self.service.get_parent(child), parent)
+                self.assertIsNone(await self.service.get_parent(("bob", child[1])))
+                event = AgentEvent(author="planner", role="user", content=UserContent(text="task"))
+                await self.service.append_events(child[1], [event], user_id=user)
+                self.assertEqual(await self.service.get_events(child[1], user_id=user), [event])
+                self.assertEqual(await self.service.get_events("parent", user_id=user), [])
+
     async def test_event_authors_are_preserved_in_a_shared_session(self):
         events = [
             AgentEvent(author="planner", role="user", content=UserContent(text="Plan the task")),

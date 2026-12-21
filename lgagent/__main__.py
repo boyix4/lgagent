@@ -62,10 +62,14 @@ async def _chat(runner: Runner, user_id: str | None) -> None:
         if not message:
             continue
 
-        previous_handler = signal.signal(
-            signal.SIGINT,
-            lambda *_: loop.call_soon_threadsafe(lambda: runner.cancel("cli", user_id=user_id)),
-        )
+        def interrupt(*_):
+            target = runner.current_round("cli", user_id=user_id)
+            if target is not None:
+                loop.call_soon_threadsafe(lambda: runner.cancel(
+                    "cli", user_id=user_id, round_id=target,
+                ))
+
+        previous_handler = signal.signal(signal.SIGINT, interrupt)
         line_open = False
         failure = None
         try:

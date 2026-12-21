@@ -3,6 +3,7 @@ model = "gemini/gemini-flash-latest"
 api_key = ""
 timeout_seconds = 60
 json_mode = false
+requires_user_last = false
 # 使用自定义服务地址时，可设置 api_base。
 # api_base = "http://localhost:8000/v1"
 

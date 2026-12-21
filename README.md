@@ -288,7 +288,7 @@ agent = Agent(
 
 Loop 将返回值序列化并读回为 JSON 值后保存；字符串、数字、布尔值、null、数组和对象均可作为结果。返回不可序列化对象、循环引用或 NaN/Infinity 时，保存对应的错误结果。
 
-`name` 是必填的 Agent 标识，会去除首尾空白且不能为空；`description` 简述职责与适用任务，默认为空。它们为后续多 Agent 注册和任务选择提供身份信息，当前尚未实现多 Agent 调度。`Runner.run()` 接受字符串或完整的用户事件，并统一以 `author="user"` 保存。
+`name` 是必填的 Agent 标识，会去除首尾空白且不能为空；`description` 简述职责与适用任务，默认为空。同一 Runner 中的 Agent 名称必须唯一，名称同时作为会话的 `author`。`Runner.run()` 接受字符串或完整的用户事件，并统一以 `author="user"` 保存。
 
 内置英文 Prompt 与组装函数位于 `lgagent/utils/prompt.py`。每次请求模型时，`assemble_prompt()` 按身份、工具使用、工作目录规则、技能概要、MCP 能力目录、异常恢复、JSON 输出的顺序组装内置块，最后添加用户的 `instruction` 块。每个启用块使用 `## {key}` 作为标题，例如 `## identity`、`## workspace`、`## skills`、`## mcp_tools` 和 `## instruction`。身份块始终包含 Agent 名称，未启用的能力、空技能目录、JSON 未启用或 instruction 为空时跳过对应块，块间以空行分隔。系统消息不写入会话历史。
 
@@ -332,7 +332,7 @@ url = "postgresql+asyncpg://postgres@127.0.0.1:5432/postgres"
 
 部署时由**一个初始化进程**创建表，再启动 worker。完整建表 SQL 集中放在 [`sql/postgresql/001_init.sql`](sql/postgresql/001_init.sql)，执行方式与重新生成方法见 [`sql/postgresql/README.md`](sql/postgresql/README.md)。当前项目按初始化方式维护表结构；worker 不自动运行 DDL。
 
-首版使用两张表。`session_events.author` 是非空的 `TEXT` 列，保存事件的 `author`，JSON `payload` 中也包含该字段。同一会话内的事件统一按 `seq` 排序。也可以通过下面的 `initialize()` 示例初始化，与执行 SQL 脚本任选一种；该方法只创建缺失的表，不更新已有表结构：
+`sessions.author` 记录负责当前会话的 Agent，`session_inbox` 保存待投递的回报。`session_events.author` 是非空的 `TEXT` 列，保存事件的 `author`，JSON `payload` 中也包含该字段。同一会话内的事件统一按 `seq` 排序。也可以通过下面的 `initialize()` 示例初始化，与执行 SQL 脚本任选一种；该方法只创建缺失的表，不更新已有表结构：
 
 ```python
 import asyncio
@@ -377,3 +377,34 @@ finally:
 - 远端 Bash 的替身测试需要 `.[sandbox]`。设置 `LGAGENT_TEST_OPENSANDBOX_URL` 和服务需要的 `LGAGENT_TEST_OPENSANDBOX_API_KEY` 可运行 OpenSandbox 真实集成测试。
 - Bubblewrap 集成测试需要支持该隔离配置的 Linux 或 WSL2。
 - PostgreSQL 集成测试使用 `LGAGENT_TEST_POSTGRES_URL`，或项目配置的 `[database].url`。需要 `.[postgres]` 及创建 schema 的数据库权限。
+
+## 多 agent 协作
+
+```python
+from lgagent import Agent, Runner
+
+async def review():
+    lead = Agent("lead", instruction="将检查任务委派给 reviewer，收到结果后汇总。")
+    reviewer = Agent("reviewer", description="检查设计中的并发问题")
+    async with Runner(lead, subagents=[reviewer]) as runner:
+        async for event in runner.run("design", "检查两个写入者同时更新计数器的风险"):
+            if event.role == "assistant" and not event.partial:
+                print(event.author, event.content.text)
+```
+
+同一 Runner 中名称必须唯一。子 agent 有独立的会话、工具和历史，共享配置及已授权的工作区。父 agent 通过以下工具协作。
+
+- `spawn_agent(author, task)` 返回子会话的 `session_id`。重复启动返回已有状态。
+- `followup_task(session_id, task)` 按顺序追加任务，也可回复子 agent 的问题。
+- `wait_agent(timeout_seconds=30)` 等待任一回报就绪。超时后可查询子会话，再决定是否继续等待。
+- `list_agents()` 只读查询当前父会话的子 Agent，返回 `agents` 列表，每项包含 `author`、`session_id` 和 `status`。
+
+子 agent 需要提问时调用 `send_message(message)`，本轮随即结束。正常完成时直接生成最终答复。两种情况都由 Worker 在本轮完成后向父会话投递一次。父轮在整批工具结果保存后、下一次模型调用前，按顺序发布回报。事件保留子 agent 的 `author` 和 `round_id`，模型收到带作者的 `assistant` 消息。要求用户消息结尾的后端可在 `[llm]` 设置 `requires_user_last = true`，运行时提示仅用于请求。
+
+使用 `rid = runner.current_round("design")` 获取活动父轮。确认 `rid` 非空后，调用 `runner.cancel("design", round_id=rid)` 只停止该轮，子任务继续。传入 `include_children=True` 同时停止子任务并清空排队任务。父轮已经结束时，使用 `runner.cancel("design", include_children=True)` 停止该会话下的子任务。实名会话需同时传入 `user_id`。
+
+会话服务按父会话和 `author` 登记子会话。主会话的 `author` 随接手的 Agent 更新，子会话的 `author` 固定。提问和正常答复均记为 `completed`，父 Agent 可用 `followup_task` 开启新一轮。新 Runner 使用同一会话服务并注册相同名称的子 Agent，即可复用原有子会话和待收消息。
+
+子 Agent 把回报写入父收件箱。父轮中断时，已接手的写入会收尾，其余回报留到下一次用户输入。PostgreSQL 在同一事务中将队首回报写入父历史并设置 `consumed_at`。已消费的记录保留供追踪，重启后只读取未消费的回报。连接池需覆盖同时执行的父子轮数，等待中的父轮仍占用一条连接。内存后端的数据随会话服务实例释放。
+
+Runner 只在执行期间保存任务、待执行的 followup 和唤醒信号。进程重启不会自动恢复执行中的任务或排队指令。

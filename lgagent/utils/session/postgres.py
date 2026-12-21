@@ -5,15 +5,17 @@ from dataclasses import dataclass
 from datetime import datetime
 from math import isfinite
 from typing import Any, cast
+from uuid import uuid4
 
 from sqlalchemy import (
     BigInteger, DateTime, ForeignKey, Index, String, Text, cast as sql_cast,
-    func, insert, select, text, update,
+    UniqueConstraint, func, insert, select, text, update,
 )
 from sqlalchemy.dialects.postgresql import JSONB, insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from ..context import SessionKey
 from ..events import AgentEvent, AssistantContent, RoundStatus
 from .base import BaseSessionService
 
@@ -26,6 +28,8 @@ class SessionRow(Base):
     __tablename__ = "sessions"
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    parent_session_pk: Mapped[int | None] = mapped_column(ForeignKey("sessions.id"))
+    author: Mapped[str | None] = mapped_column(Text)
     user_id: Mapped[str | None] = mapped_column(Text)
     session_id: Mapped[str] = mapped_column(Text)
     round_id: Mapped[str | None] = mapped_column(String(32))
@@ -34,6 +38,7 @@ class SessionRow(Base):
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     __table_args__ = (
+        UniqueConstraint("parent_session_pk", "author"),
         Index("uq_sessions_user", "user_id", "session_id", unique=True,
               postgresql_where=text("user_id IS NOT NULL")),
         Index("uq_sessions_anonymous", "session_id", unique=True,
@@ -50,6 +55,21 @@ class SessionEventRow(Base):
     round_id: Mapped[str | None] = mapped_column(String(32))
     payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class InboxRow(Base):
+    __tablename__ = "session_inbox"
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    session_pk: Mapped[int] = mapped_column(ForeignKey("sessions.id"))
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+    __table_args__ = (
+        Index("ix_session_inbox_pending", "session_pk", "id",
+              postgresql_where=text("consumed_at IS NULL")),
+    )
 
 
 @dataclass
@@ -98,6 +118,71 @@ class PostgresSessionService(BaseSessionService):
     def _check_open(self) -> None:
         if self._closed:
             raise RuntimeError("The session service is closed")
+
+    async def create_child(self, parent: SessionKey, author: str) -> SessionKey:
+        user_id, session_id = parent
+        child_id = uuid4().hex
+        async with self._transaction(session_id, user_id) as (connection, parent_pk):
+            if parent_pk is None:
+                raise ValueError("Unknown parent session")
+            await connection.execute(pg_insert(SessionRow).values(
+                user_id=user_id, session_id=child_id, parent_session_pk=parent_pk, author=author,
+            ).on_conflict_do_nothing(index_elements=["parent_session_pk", "author"]))
+            child_id = (await connection.execute(select(SessionRow.session_id).where(
+                SessionRow.parent_session_pk == parent_pk, SessionRow.author == author,
+                SessionRow.user_id == user_id,
+            ))).scalar_one()
+        return user_id, child_id
+
+    async def get_children(self, parent: SessionKey) -> dict[str, tuple[str, RoundStatus | None]]:
+        async with self._transaction(parent[1], parent[0]) as (connection, pk):
+            if pk is None:
+                return {}
+            rows = await connection.execute(select(
+                SessionRow.author, SessionRow.session_id, SessionRow.round_status,
+            ).where(SessionRow.parent_session_pk == pk, SessionRow.user_id == parent[0]))
+            return {row.author: (row.session_id, row.round_status) for row in rows}
+
+    async def enqueue(self, child: SessionKey, event: AgentEvent) -> None:
+        # Use the child's connection even when the parent is waiting under its lock.
+        async with self._transaction(child[1], child[0]) as (connection, pk):
+            parent_pk = await connection.scalar(select(SessionRow.parent_session_pk).where(
+                SessionRow.id == pk, SessionRow.author == event.author,
+            ))
+            if parent_pk is None or event.role != "assistant":
+                raise ValueError("Invalid child report")
+            await connection.execute(insert(InboxRow).values(
+                session_pk=parent_pk, payload=event.model_dump(mode="json"),
+            ))
+
+    async def has_reports(self, key: SessionKey) -> bool:
+        async with self._transaction(key[1], key[0]) as (connection, pk):
+            return await connection.scalar(select(InboxRow.id).where(
+                InboxRow.session_pk == pk, InboxRow.consumed_at.is_(None),
+            ).limit(1)) is not None
+
+    async def receive(self, key: SessionKey) -> AgentEvent | None:
+        async with self._transaction(key[1], key[0], write=True) as (connection, pk):
+            head = select(InboxRow.id).where(
+                InboxRow.session_pk == pk, InboxRow.consumed_at.is_(None),
+            ).order_by(InboxRow.id).limit(1)
+            payload = await connection.scalar(update(InboxRow).where(
+                InboxRow.id == head.scalar_subquery(), InboxRow.consumed_at.is_(None),
+            ).values(consumed_at=func.clock_timestamp()).returning(InboxRow.payload))
+            if payload is None:
+                return None
+            report = AgentEvent.model_validate(payload)
+            await self._append(connection, pk, [payload])
+            return report
+
+    async def get_parent(self, key: SessionKey) -> SessionKey | None:
+        user_id, session_id = key
+        async with self._transaction(session_id, user_id) as (connection, pk):
+            parent_pk = select(SessionRow.parent_session_pk).where(SessionRow.id == pk)
+            parent_id = await connection.scalar(select(SessionRow.session_id).where(
+                SessionRow.id == parent_pk.scalar_subquery(), SessionRow.user_id == user_id,
+            ))
+            return (user_id, parent_id) if parent_id is not None else None
 
     @asynccontextmanager
     async def locked(
@@ -181,7 +266,7 @@ class PostgresSessionService(BaseSessionService):
                 async with self._transaction(session_id, user_id, write=True) as transaction:
                     yield transaction
         else:
-            # Read-only calls neither create a session nor take its execution lock.
+            # Lookup and inbox operations do not need the target execution lock.
             async with self._engine.connect() as connection:
                 async with connection.begin():
                     session_pk = (await connection.execute(select(SessionRow.id).where(
@@ -212,31 +297,43 @@ class PostgresSessionService(BaseSessionService):
     ) -> None:
         payloads = [event.model_dump(mode="json") for event in events]
         async with self._transaction(session_id, user_id, write=True) as (connection, session_pk):
-            if not payloads:
-                return
-            last_seq = (await connection.execute(select(func.coalesce(func.max(
-                SessionEventRow.seq,
-            ), 0)).where(SessionEventRow.session_pk == session_pk))).scalar_one()
-            await connection.execute(insert(SessionEventRow), [
-                {"session_pk": session_pk, "seq": last_seq + index,
-                 "author": payload["author"], "round_id": payload["round_id"], "payload": payload}
-                for index, payload in enumerate(payloads, start=1)
-            ])
-            await connection.execute(update(SessionRow).where(SessionRow.id == session_pk).values(
-                updated_at=func.clock_timestamp(),
-            ))
+            await self._append(connection, session_pk, payloads)
+
+    @staticmethod
+    async def _append(
+        connection: AsyncConnection, session_pk: int, payloads: list[dict[str, Any]],
+    ) -> None:
+        if not payloads:
+            return
+        last_seq = (await connection.execute(select(func.coalesce(func.max(
+            SessionEventRow.seq,
+        ), 0)).where(SessionEventRow.session_pk == session_pk))).scalar_one()
+        await connection.execute(insert(SessionEventRow), [
+            {"session_pk": session_pk, "seq": last_seq + index,
+             "author": payload["author"], "round_id": payload["round_id"], "payload": payload}
+            for index, payload in enumerate(payloads, start=1)
+        ])
+        await connection.execute(update(SessionRow).where(SessionRow.id == session_pk).values(
+            updated_at=func.clock_timestamp(),
+        ))
 
     async def set_round_status(
         self, session_id: str, round_status: RoundStatus, *,
-        user_id: str | None = None, round_id: str | None = None,
+        user_id: str | None = None, round_id: str | None = None, author: str | None = None,
     ) -> None:
         values: dict[str, Any] = {"round_status": round_status, "updated_at": func.clock_timestamp()}
         if round_id is not None:
             values["round_id"] = round_id
         async with self._transaction(session_id, user_id, write=True) as (connection, session_pk):
-            await connection.execute(update(SessionRow).where(SessionRow.id == session_pk).values(
-                **values,
-            ))
+            statement = update(SessionRow).where(SessionRow.id == session_pk)
+            if author is not None:
+                statement = statement.where(
+                    SessionRow.parent_session_pk.is_(None) | (SessionRow.author == author),
+                )
+                values["author"] = author
+            result = await connection.execute(statement.values(**values))
+            if not result.rowcount:
+                raise ValueError("Child session belongs to another author")
 
     async def _recover_running(self, session_id: str, user_id: str | None) -> None:
         async with self._transaction(session_id, user_id) as (connection, session_pk):

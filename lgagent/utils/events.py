@@ -87,7 +87,9 @@ class AgentEvent(EventModel):
         return content_type.model_validate(value)
 
 
-def pending_tool_calls(events: list[AgentEvent]) -> tuple[ToolCall, ...]:
+def pending_tool_calls(
+    events: list[AgentEvent], subagent_authors: frozenset[str] = frozenset(),
+) -> tuple[ToolCall, ...]:
     results: set[tuple[str | None, str, str]] = set()
     for event in reversed(events):
         if event.partial:
@@ -95,6 +97,8 @@ def pending_tool_calls(events: list[AgentEvent]) -> tuple[ToolCall, ...]:
         if isinstance(event.content, ToolContent):
             results.add((event.round_id, event.content.tool_call_id, event.content.name))
         elif isinstance(event.content, AssistantContent):
+            if event.author in subagent_authors and not event.content.tool_call:
+                continue
             return tuple(call for call in event.content.tool_call
                          if (event.round_id, call.tool_call_id, call.name) not in results)
         else:

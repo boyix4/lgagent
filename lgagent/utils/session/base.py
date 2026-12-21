@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Iterable
 from contextlib import AbstractAsyncContextManager
 
+from ..context import SessionKey
 from ..events import AgentEvent, RoundStatus
 
 
@@ -15,6 +16,34 @@ class BaseSessionService(ABC):
         if user_id is not None and not user_id.strip():
             raise ValueError("user_id must be non-empty")
         return user_id, session_id
+
+    @abstractmethod
+    async def create_child(self, parent: SessionKey, author: str) -> SessionKey:
+        """Allocate an independent session under an existing parent."""
+
+    @abstractmethod
+    async def get_children(self, parent: SessionKey) -> dict[str, tuple[str, RoundStatus | None]]:
+        """Map direct child authors to their session IDs and latest round statuses."""
+
+    async def get_child(self, parent: SessionKey, author: str) -> SessionKey | None:
+        child = (await self.get_children(parent)).get(author)
+        return (parent[0], child[0]) if child else None
+
+    @abstractmethod
+    async def enqueue(self, child: SessionKey, event: AgentEvent) -> None:
+        """Route a child report to its parent without acquiring the parent lock."""
+
+    @abstractmethod
+    async def has_reports(self, key: SessionKey) -> bool:
+        """Check readiness without consuming the inbox."""
+
+    @abstractmethod
+    async def receive(self, key: SessionKey) -> AgentEvent | None:
+        """Atomically consume the oldest pending report and append it to history."""
+
+    @abstractmethod
+    async def get_parent(self, key: SessionKey) -> SessionKey | None:
+        """Return the immediate parent of a child session."""
 
     @abstractmethod
     def locked(
@@ -43,9 +72,9 @@ class BaseSessionService(ABC):
     @abstractmethod
     async def set_round_status(
         self, session_id: str, round_status: RoundStatus, *,
-        user_id: str | None = None, round_id: str | None = None,
+        user_id: str | None = None, round_id: str | None = None, author: str | None = None,
     ) -> None:
-        """Save status independently; an omitted round_id retains the current ID."""
+        """Save status and optionally bind the executing author and round ID."""
 
     @abstractmethod
     async def aclose(self) -> None:

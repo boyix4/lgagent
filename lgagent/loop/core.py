@@ -34,16 +34,17 @@ def _after_llm(state: LoopState) -> Literal["tool", "__end__"]:
     return END
 
 
-def _entry(state: LoopState) -> Literal["llm", "tool", "__end__"]:
+def _entry(state: LoopState, subagent_authors: frozenset[str]) -> Literal["llm", "tool", "__end__"]:
     events = state["events"]
-    if pending_tool_calls(events):
+    if pending_tool_calls(events, subagent_authors):
         return "tool"
-    if events and (events[-1].role in ("user", "tool") or events[-1].partial):
+    if events and (events[-1].role in ("user", "tool") or events[-1].partial
+                   or events[-1].author in subagent_authors):
         return "llm"
     return END
 
 
-def _as_message(event: AgentEvent) -> dict[str, Any]:
+def _as_message(event: AgentEvent, subagent_authors: frozenset[str]) -> dict[str, Any]:
     content = event.content
     if event.partial and isinstance(content, AssistantContent):
         return {"role": "assistant", "content": content.text or ""}
@@ -56,6 +57,8 @@ def _as_message(event: AgentEvent) -> dict[str, Any]:
             "content": json.dumps(content.result, ensure_ascii=False, allow_nan=False),
         }
     message: dict[str, Any] = {"role": event.role, "content": content.text}
+    if event.author in subagent_authors and not content.tool_call:
+        message["content"] = f"[{event.author}] {content.text or ''}"
     if content.tool_call:
         message["tool_calls"] = [
             {
@@ -88,16 +91,18 @@ class AgentLoop:
     def __init__(
         self, agent: Agent, config: RunnerConfig, tools: Mapping[str, Tool],
         *, workspace_enabled: bool, skills: tuple[Skill, ...],
+        subagent_authors: frozenset[str] = frozenset(),
     ) -> None:
         self._agent = agent
         self._config = config
         self._tools = tools
         self._workspace_enabled = workspace_enabled
         self._skills = skills
+        self.subagent_authors = subagent_authors
         graph = StateGraph(LoopState, context_schema=RunContext)
         graph.add_node("llm", self._llm)
         graph.add_node("tool", self._tool)
-        graph.add_conditional_edges(START, _entry)
+        graph.add_conditional_edges(START, lambda state: _entry(state, subagent_authors))
         graph.add_conditional_edges("llm", _after_llm)
         graph.add_edge("tool", "llm")
         self._graph = graph.compile()
@@ -119,20 +124,29 @@ class AgentLoop:
 
     async def _llm(self, state: LoopState, runtime: Runtime[RunContext]) -> LoopState:
         cancelled = runtime.context["cancelled"]
-        if cancelled.is_set():
-            return {"events": []}
+        reports = []
+        receive = runtime.context.get("receive")
+        while receive and not cancelled.is_set():
+            report = await receive()
+            if report is None:
+                break
+            runtime.stream_writer(report)
+            reports.append(report)
+        if cancelled.is_set() or "final_report" in runtime.context:
+            return {"events": reports}
 
-        model = asyncio.create_task(self._read_model(state["events"], runtime))
+        history = state["events"] + reports if reports else state["events"]
+        model = asyncio.create_task(self._read_model(history, runtime))
         stop = asyncio.create_task(cancelled.wait())
         try:
             await asyncio.wait((model, stop), return_when=asyncio.FIRST_COMPLETED)
             if cancelled.is_set():
-                return {"events": []}
+                return {"events": reports}
             event = await runtime.context["publish"](
                 AgentEvent(author=self._agent.name, role="assistant", content=model.result()),
             )
             runtime.stream_writer(event)
-            return {"events": [event]}
+            return {"events": [*reports, event]}
         finally:
             model.cancel()
             stop.cancel()
@@ -156,8 +170,10 @@ class AgentLoop:
             request_options["response_format"] = {"type": "json_object"}
         messages = [
             {"role": "system", "content": system_prompt},
-            *(_as_message(event) for event in history),
+            *(_as_message(event, self.subagent_authors) for event in history),
         ]
+        if config.requires_user_last and messages[-1]["role"] == "assistant":
+            messages.append({"role": "user", "content": "[runtime] Continue the current task."})
         tools = deepcopy([tool.schema for tool in self._tools.values()])
         if tools:
             request_options["tools"] = tools
@@ -227,7 +243,9 @@ class AgentLoop:
         events = []
         for call in pending_tool_calls(state["events"]):
             tool = self._tools.get(call.name)
-            if cancelled.is_set():
+            if "final_report" in runtime.context:
+                result = {"error": "round_completed"}
+            elif cancelled.is_set():
                 result = {"error": "cancelled"}
             else:
                 try:

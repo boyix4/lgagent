@@ -34,6 +34,7 @@ class ModelConfig(BaseModel):
     api_base: str | None = Field(default=None, min_length=1)
     timeout_seconds: float = Field(default=60, gt=0)
     json_mode: bool = False
+    requires_user_last: bool = False
     completion_options: dict[str, JsonValue] = Field(default_factory=dict)
 
     @field_validator("api_key")
